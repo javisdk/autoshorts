@@ -91,6 +91,11 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon_ico():
+    return FileResponse(STATIC / "favicon.ico", media_type="image/x-icon")
+
+
 def _allowed_hosts():
     extra = {h.strip().lower() for h in os.environ.get("AUTOSHORTS_ALLOWED_HOSTS", "").split(",") if h.strip()}
     try:

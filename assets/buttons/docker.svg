@@ -1,8 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="38" viewBox="0 0 128 38" role="img" aria-label="Docker">
-  <rect x="0.75" y="0.75" width="126.5" height="36.5" rx="9" fill="#14161c" stroke="#2c3140" stroke-width="1.5"/>
-  <g fill="none" stroke="#6aa8ff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-    <rect x="17" y="13" width="16" height="12" rx="2"/>
-    <path d="M17 17h16M22 13v12M28 13v12"/>
+  <rect x="0.75" y="0.75" width="126.5" height="36.5" rx="9" fill="#14161c" stroke="#2c3140" stroke-width="1.2"/>
+  <g fill="#5fa8ff">
+    <rect x="17" y="16" width="3.8" height="3.4" rx="0.6"/>
+    <rect x="21.7" y="16" width="3.8" height="3.4" rx="0.6"/>
+    <rect x="26.4" y="16" width="3.8" height="3.4" rx="0.6"/>
+    <rect x="21.7" y="11.7" width="3.8" height="3.4" rx="0.6"/>
+    <rect x="26.4" y="11.7" width="3.8" height="3.4" rx="0.6"/>
+    <path d="M15.2 20.6h17.4c.5 0 .9-.3 1.2-.7.4-.5 1.1-.8 1.9-.7-.2 1.2-.7 2.2-1.6 2.8-1.4 3.4-4.7 5.2-9.2 5.2-5.3 0-9.1-2.2-9.9-6.2a.4.4 0 0 1 .2-.4Z"/>
   </g>
-  <text x="42" y="24" fill="#eef0f4" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13.5" font-weight="600" letter-spacing="-0.1">Docker</text>
+  <text x="44" y="24" fill="#eef0f4" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="13.5" font-weight="600" letter-spacing="-0.1">Docker</text>
 </svg>

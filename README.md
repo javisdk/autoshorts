@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="app/static/icon.svg" alt="AutoShorts logo" width="68" height="68">
+
 # AutoShorts
 
 Self-hosted short-form video publisher and scheduler for YouTube, TikTok, Instagram Reels, and Facebook Reels.

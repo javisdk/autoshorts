@@ -1,5 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="150" height="38" viewBox="0 0 150 38" role="img" aria-label="Quick Start">
-  <rect x="0.75" y="0.75" width="148.5" height="36.5" rx="9" fill="#ffd34d" stroke="#f5c430" stroke-width="1.5"/>
-  <path d="M24 11 16 21h6l-1.5 6 8.5-10h-6z" fill="#1b1600"/>
-  <text x="38" y="24" fill="#1b1600" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13.5" font-weight="700" letter-spacing="-0.1">Quick Start</text>
+  <defs>
+    <linearGradient id="qs-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffe16a"/>
+      <stop offset="100%" stop-color="#f2b729"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.75" y="0.75" width="148.5" height="36.5" rx="9" fill="url(#qs-bg)" stroke="#e5aa1d" stroke-width="1.2"/>
+  <!-- AutoShorts vertical short-frame play icon -->
+  <path fill="#171203" fill-rule="evenodd" d="M18.6 10.5h7.8a2.3 2.3 0 0 1 2.3 2.3v12.4a2.3 2.3 0 0 1-2.3 2.3h-7.8a2.3 2.3 0 0 1-2.3-2.3V12.8a2.3 2.3 0 0 1 2.3-2.3Zm2.2 5.4v6.2a.55.55 0 0 0 .85.46l4.75-3.1a.55.55 0 0 0 0-.92l-4.75-3.1a.55.55 0 0 0-.85.46Z"/>
+  <text x="38" y="24" fill="#171203" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" letter-spacing="-0.1">Quick Start</text>
 </svg>
