@@ -37,11 +37,25 @@ def _parse_port(raw: str | None) -> int:
     return port
 
 
+def _parse_max_upload_mb(raw: str | None) -> int:
+    text = (raw or "").strip()
+    if not text:
+        return 1024
+    if not re.fullmatch(r"[0-9]+", text):
+        raise ValueError(f"AUTOSHORTS_MAX_UPLOAD_MB no válido: {text!r}")
+    mb = int(text)
+    if mb < 1:
+        raise ValueError(f"AUTOSHORTS_MAX_UPLOAD_MB debe ser >= 1: {mb}")
+    return mb
+
+
 PORT = _parse_port(os.environ.get("AUTOSHORTS_PORT"))
-MAX_UPLOAD_BYTES = max(1, int(os.environ.get("AUTOSHORTS_MAX_UPLOAD_MB", "1024"))) * 1024 * 1024
+MAX_UPLOAD_BYTES = _parse_max_upload_mb(os.environ.get("AUTOSHORTS_MAX_UPLOAD_MB")) * 1024 * 1024
 OAUTH_STATE_TTL = 1800
 OAUTH_MAX_STATES = 128
 SECRET_KEYS = app_secrets.SECRET_SETTING_KEYS
+_BOOL_SETTING_KEYS = frozenset(("youtube_add_shorts_tag", "tiktok_private_fallback"))
+_INT_SETTING_KEYS = frozenset(("max_attempts", "delete_after_days"))
 OAUTH = {"youtube": (youtube, "youtube_client_id"), "tiktok": (tiktok, "tiktok_client_key"), "meta": (meta, "meta_app_id")}
 VIDEO_EXT = {".mp4", ".mov", ".webm", ".m4v"}
 _META_VERSION_RE = re.compile(r"^v\d+\.\d+$")
@@ -282,8 +296,15 @@ async def oauth_paste(platform: str, request: Request):
     return {"ok": True}
 
 
+def _check_id(val: int, label: str = "ID") -> int:
+    if not (1 <= val <= _MAX_SQLITE_INT):
+        raise HTTPException(400, f"{label} no válido")
+    return val
+
+
 @app.patch("/api/accounts/{acc_id}")
 async def patch_account(acc_id: int, request: Request):
+    _check_id(acc_id, "ID de cuenta")
     if not db.one("SELECT id FROM accounts WHERE id=?", (acc_id,)):
         raise HTTPException(404, "Cuenta no encontrada")
     body = await _json_dict(request)
@@ -291,6 +312,8 @@ async def patch_account(acc_id: int, request: Request):
     for k, v in fields.items():
         if isinstance(v, (dict, list)):
             raise HTTPException(400, f"Valor no válido para {k}")
+    if "name" in fields and not isinstance(fields["name"], str):
+        raise HTTPException(400, "Valor no válido para name")
     if "enabled" in fields:
         ev = fields["enabled"]
         if isinstance(ev, bool):
@@ -318,6 +341,7 @@ async def patch_account(acc_id: int, request: Request):
 
 @app.post("/api/accounts/{acc_id}/sync")
 def sync_account(acc_id: int):
+    _check_id(acc_id, "ID de cuenta")
     acc = db.one("SELECT * FROM accounts WHERE id=?", (acc_id,))
     if not acc:
         raise HTTPException(404)
@@ -329,6 +353,7 @@ def sync_account(acc_id: int):
 
 @app.delete("/api/accounts/{acc_id}")
 def delete_account(acc_id: int):
+    _check_id(acc_id, "ID de cuenta")
     db.x("DELETE FROM accounts WHERE id=?", (acc_id,))
     return {"ok": True}
 
@@ -414,6 +439,11 @@ def create_post(file: UploadFile = File(...), title: str = Form(""), description
         raise HTTPException(400, "Opciones JSON no válidas") from exc
     if not isinstance(parsed_opts, dict):
         raise HTTPException(400, "Las opciones deben ser un objeto JSON")
+    if "yt_tags" in parsed_opts:
+        if parsed_opts["yt_tags"] is None:
+            parsed_opts.pop("yt_tags", None)
+        elif not isinstance(parsed_opts["yt_tags"], str):
+            raise HTTPException(400, "yt_tags debe ser texto separado por comas")
     if schedule_mode not in ("now", "at", "slot"):
         raise HTTPException(400, "Modo de programación no válido")
     if schedule_mode == "at":
@@ -424,7 +454,15 @@ def create_post(file: UploadFile = File(...), title: str = Form(""), description
         except (OSError, OverflowError, ValueError) as exc:
             raise HTTPException(400, "Fecha y hora programadas fuera de rango") from exc
     try:
-        ids = sorted({int(i) for i in account_ids.split(",") if i.strip()})
+        parsed_ids = []
+        for raw in account_ids.split(","):
+            item = raw.strip()
+            if not item:
+                continue
+            if not re.fullmatch(r"[0-9]+", item) or len(item) > 20:
+                raise HTTPException(400, "Cuentas no válidas")
+            parsed_ids.append(_check_id(int(item), "ID de cuenta"))
+        ids = sorted(set(parsed_ids))
     except ValueError as exc:
         raise HTTPException(400, "Cuentas no válidas") from exc
     if not ids:
@@ -494,14 +532,17 @@ def create_post(file: UploadFile = File(...), title: str = Form(""), description
 
 @app.patch("/api/posts/{post_id}")
 async def patch_post(post_id: int, request: Request):
+    _check_id(post_id, "ID de publicación")
     existing = db.one("SELECT id, options FROM posts WHERE id=?", (post_id,))
     if not existing:
         raise HTTPException(404, "Publicación no encontrada")
     body = await _json_dict(request)
     fields = {k: body[k] for k in ("title", "description", "tags", "tiktok_caption", "instagram_caption",
                                    "facebook_caption", "scheduled_at") if k in body}
-    for k in ("title", "description", "tags", "tiktok_caption", "instagram_caption", "facebook_caption"):
-        if k in fields and isinstance(fields[k], (dict, list)):
+    if "title" in fields and not isinstance(fields["title"], str):
+        raise HTTPException(400, "Valor no válido para title")
+    for k in ("description", "tags", "tiktok_caption", "instagram_caption", "facebook_caption"):
+        if k in fields and fields[k] is not None and not isinstance(fields[k], str):
             raise HTTPException(400, f"Valor no válido para {k}")
     if "scheduled_at" in fields:
         raw_ts = fields["scheduled_at"]
@@ -525,6 +566,8 @@ async def patch_post(post_id: int, request: Request):
         for k, v in body["options"].items():
             if v is None:
                 merged.pop(k, None)
+            elif k == "yt_tags" and not isinstance(v, str):
+                raise HTTPException(400, "yt_tags debe ser texto separado por comas")
             else:
                 merged[k] = v
         fields["options"] = json.dumps(merged)
@@ -535,6 +578,9 @@ async def patch_post(post_id: int, request: Request):
 
 @app.post("/api/posts/{post_id}/now")
 def post_now(post_id: int):
+    _check_id(post_id, "ID de publicación")
+    if not db.one("SELECT id FROM posts WHERE id=?", (post_id,)):
+        raise HTTPException(404, "Publicación no encontrada")
     db.update("posts", post_id, scheduled_at=time.time())
     db.x("UPDATE targets SET next_try_at=0 WHERE post_id=? AND status='pending'", (post_id,))
     worker.WAKE.set()
@@ -543,6 +589,7 @@ def post_now(post_id: int):
 
 @app.delete("/api/posts/{post_id}")
 def delete_post(post_id: int, keep_file: bool = False):
+    _check_id(post_id, "ID de publicación")
     with db.connect() as con:
         con.execute("BEGIN IMMEDIATE")
         row = con.execute("SELECT * FROM posts WHERE id=?", (post_id,)).fetchone()
@@ -562,6 +609,7 @@ def delete_post(post_id: int, keep_file: bool = False):
 @app.post("/api/targets/{target_id}/remote")
 async def update_remote(target_id: int, request: Request):
     """Cambia en la plataforma un vídeo ya publicado: visibilidad y/o título y descripción (de momento YouTube)."""
+    _check_id(target_id, "ID de envío")
     body = await _json_dict(request)
     t = db.one("SELECT * FROM targets WHERE id=?", (target_id,))
     if not t or t["status"] != "done" or not t["remote_id"]:
@@ -576,6 +624,8 @@ async def update_remote(target_id: int, request: Request):
         raise HTTPException(404, "Publicación no encontrada")
     texts = body.get("sync_text")
     if texts:
+        # sync_text updates title and description (including hashtags); snippet.tags stays intact
+        # to preserve compatibility with existing youtube.update_video(acc, id, privacy, title, description) callers.
         sync_title, sync_desc, _ = youtube.format_title_description(post)
     else:
         sync_title, sync_desc = None, None
@@ -600,6 +650,7 @@ async def update_remote(target_id: int, request: Request):
 @app.get("/api/posts/{post_id}/frame")
 def post_frame(post_id: int, at: str = "end", w: int = 480):
     """Fotograma del vídeo para elegir miniatura (at = end | start | segundos)."""
+    _check_id(post_id, "ID de publicación")
     p = db.one("SELECT video_path, duration FROM posts WHERE id=?", (post_id,))
     safe_path = db.safe_child_path(db.VIDEOS_DIR, p["video_path"]) if p else None
     if not safe_path or not safe_path.is_file():
@@ -614,6 +665,7 @@ def post_frame(post_id: int, at: str = "end", w: int = 480):
 @app.post("/api/posts/{post_id}/thumbnail")
 async def post_thumbnail(post_id: int, request: Request):
     """Guarda el momento de la miniatura y, si ya está publicado en YouTube, la cambia allí."""
+    _check_id(post_id, "ID de publicación")
     at = str((await _json_dict(request)).get("at", "end"))
     p = db.one("SELECT * FROM posts WHERE id=?", (post_id,))
     if not p:
@@ -636,6 +688,7 @@ async def post_thumbnail(post_id: int, request: Request):
 
 @app.post("/api/targets/{target_id}/retry")
 def retry_target(target_id: int):
+    _check_id(target_id, "ID de envío")
     with db.connect() as con:
         cur = con.execute(
             "UPDATE targets SET status='pending', attempts=0, next_try_at=0, error=NULL, resume=NULL, updated_at=? "
@@ -653,12 +706,14 @@ def retry_target(target_id: int):
 
 @app.post("/api/targets/{target_id}/cancel")
 def cancel_target(target_id: int):
+    _check_id(target_id, "ID de envío")
     db.x("UPDATE targets SET status='cancelled' WHERE id=? AND status IN ('pending','error')", (target_id,))
     return {"ok": True}
 
 
 @app.get("/video/{post_id}")
 def video(post_id: int):
+    _check_id(post_id, "ID de publicación")
     p = db.one("SELECT video_path FROM posts WHERE id=?", (post_id,))
     safe_path = db.safe_child_path(db.VIDEOS_DIR, p["video_path"]) if p else None
     if not safe_path or not safe_path.is_file():
@@ -677,7 +732,7 @@ def templates():
 async def save_template(request: Request):
     b = await _json_dict(request)
     for k in ("name", "title", "description", "tags", "tiktok_caption"):
-        if k in b and isinstance(b[k], (dict, list)):
+        if k in b and isinstance(b[k], (bool, dict, list)):
             raise HTTPException(400, f"Valor no válido para {k}")
     if "name" not in b or b["name"] is None or not str(b["name"]).strip():
         raise HTTPException(400, "El nombre de la plantilla es obligatorio")
@@ -705,6 +760,7 @@ async def save_template(request: Request):
 
 @app.delete("/api/templates/{tpl_id}")
 def delete_template(tpl_id: int):
+    _check_id(tpl_id, "ID de plantilla")
     db.x("DELETE FROM templates WHERE id=?", (tpl_id,))
     return {"ok": True}
 
@@ -714,13 +770,23 @@ async def save_settings(request: Request):
     body = await _json_dict(request)
     for k, v in list(body.items()):
         if k in SECRET_KEYS:  # el valor enmascarado significa "sin cambios"
-            if isinstance(v, (dict, list)):
-                raise HTTPException(400, f"Valor no válido para {k}")
-            if isinstance(v, str) and v.strip().startswith("••"):
-                body.pop(k)
-            elif v is None:
+            if v is None:
                 body.pop(k, None)
-        elif v is None or isinstance(v, (dict, list)):
+            elif not isinstance(v, str):
+                raise HTTPException(400, f"Valor no válido para {k}")
+            elif v.strip().startswith("••"):
+                body.pop(k)
+        elif k in _BOOL_SETTING_KEYS:
+            if isinstance(v, bool):
+                body[k] = "1" if v else "0"
+            elif isinstance(v, str) and v.strip() in ("0", "1"):
+                body[k] = v.strip()
+            else:
+                raise HTTPException(400, f"Valor no válido para {k}")
+        elif k in _INT_SETTING_KEYS:
+            if v is None or isinstance(v, (dict, list)):
+                raise HTTPException(400, f"Valor no válido para {k}")
+        elif not isinstance(v, str):
             raise HTTPException(400, f"Valor no válido para {k}")
     clean = {k: (v.strip() if isinstance(v, str) else v) for k, v in body.items()}
     if "meta_graph_version" in clean and clean["meta_graph_version"]:
@@ -756,25 +822,31 @@ async def save_settings(request: Request):
             clean["slots"] = ",".join(normalized)
     if "max_attempts" in clean:
         raw_ma = clean["max_attempts"]
-        if isinstance(raw_ma, bool):
+        if isinstance(raw_ma, (bool, float)) or not isinstance(raw_ma, (int, str)):
             raise HTTPException(400, "max_attempts debe ser un entero entre 1 y 20")
-        try:
-            ma = int(str(raw_ma))
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(400, "max_attempts debe ser un entero entre 1 y 20") from exc
+        if isinstance(raw_ma, int):
+            ma = raw_ma
+        else:
+            s_ma = raw_ma.strip()
+            if not re.fullmatch(r"[0-9]+", s_ma) or len(s_ma) > 3:
+                raise HTTPException(400, "max_attempts debe ser un entero entre 1 y 20")
+            ma = int(s_ma)
         if not 1 <= ma <= 20:
             raise HTTPException(400, "max_attempts debe estar entre 1 y 20")
         clean["max_attempts"] = str(ma)
     if "delete_after_days" in clean:
         raw_dad = clean["delete_after_days"]
-        if isinstance(raw_dad, bool):
-            raise HTTPException(400, "delete_after_days debe ser un entero >= 0")
-        try:
-            dad = int(str(raw_dad))
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(400, "delete_after_days debe ser un entero >= 0") from exc
-        if dad < 0:
-            raise HTTPException(400, "delete_after_days no puede ser negativo")
+        if isinstance(raw_dad, (bool, float)) or not isinstance(raw_dad, (int, str)):
+            raise HTTPException(400, "delete_after_days debe ser un entero entre 0 y 36500")
+        if isinstance(raw_dad, int):
+            dad = raw_dad
+        else:
+            s_dad = raw_dad.strip()
+            if not re.fullmatch(r"[0-9]+", s_dad) or len(s_dad) > 6:
+                raise HTTPException(400, "delete_after_days debe ser un entero entre 0 y 36500")
+            dad = int(s_dad)
+        if not 0 <= dad <= 36500:
+            raise HTTPException(400, "delete_after_days debe estar entre 0 y 36500")
         clean["delete_after_days"] = str(dad)
     db.set_settings(clean)
     return {"ok": True}
@@ -787,9 +859,13 @@ def series_references():
 
 # ---------- automatizaciones (series) ----------
 
+def _with_running(s):
+    s["running"] = series_scheduler.is_running(s["id"]) or s["status"] == "running"
+    return s
+
+
 def _series_summary(row):
-    r = series_config.series_row(row)
-    r["running"] = series_scheduler.is_running(r["id"]) or r["status"] == "running"
+    r = _with_running(series_config.series_row(row))
     r["next_publish_at"] = series_scheduler.next_publish(r) if r["enabled"] else None
     r.pop("content")
     return r
@@ -802,15 +878,16 @@ def catalog():
 
 @app.get("/api/series")
 def list_series():
-    return [series_config.series_row(r) for r in db.q("SELECT * FROM series ORDER BY id")]
+    return [_with_running(series_config.series_row(raw)) for raw in db.q("SELECT * FROM series ORDER BY id")]
 
 
 @app.get("/api/series/{series_id}")
 def get_series(series_id: int):
+    _check_id(series_id, "ID de serie")
     s = series_scheduler.get(series_id)
     if not s:
         raise HTTPException(404)
-    return s
+    return _with_running(s)
 
 
 @app.post("/api/series")
@@ -838,13 +915,12 @@ async def create_series(request: Request):
     cols = {**clean, "kind": "daily_series", "status": "paused", "message": "Lista para configurar.",
             "created_at": now, "updated_at": now}
     sid = db.x(f"INSERT INTO series({','.join(cols)}) VALUES({','.join('?' * len(cols))})", tuple(cols.values()))
-    return series_scheduler.get(sid)
+    return _with_running(series_scheduler.get(sid))
 
 
 @app.patch("/api/series/{series_id}")
 async def patch_series(series_id: int, request: Request):
-    if not (1 <= series_id <= _MAX_SQLITE_INT):
-        raise HTTPException(400, "ID de serie no válido")
+    _check_id(series_id, "ID de serie")
     current = series_scheduler.get(series_id)
     if not current:
         raise HTTPException(404)
@@ -857,11 +933,12 @@ async def patch_series(series_id: int, request: Request):
     elif not clean["enabled"] and current["enabled"]:
         clean |= {"status": "paused", "message": "Pausada."}
     db.update("series", series_id, **clean)
-    return series_scheduler.get(series_id)
+    return _with_running(series_scheduler.get(series_id))
 
 
 @app.delete("/api/series/{series_id}")
 def delete_series(series_id: int):
+    _check_id(series_id, "ID de serie")
     if series_scheduler.is_running(series_id):
         raise HTTPException(409, "Se está generando ahora mismo; espera a que termine")
     db.x("DELETE FROM series WHERE id=?", (series_id,))
@@ -872,6 +949,7 @@ def delete_series(series_id: int):
 def run_series(series_id: int, queue: bool = False, test: bool = False):
     """Ejecuta el generador externo para hoy: vista previa (queue=false), publicar a la hora configurada
     (queue=true) o prueba privada en YouTube (test=true)."""
+    _check_id(series_id, "ID de serie")
     s = series_scheduler.get(series_id)
     if not s:
         raise HTTPException(404)
@@ -888,6 +966,7 @@ def run_series(series_id: int, queue: bool = False, test: bool = False):
 
 @app.get("/api/series/{series_id}/video")
 def series_video(series_id: int, preview: bool = False):
+    _check_id(series_id, "ID de serie")
     s = series_scheduler.get(series_id)
     prefix = series_scheduler.VIDEO_PREFIX
     out_dir = series_scheduler.output_dir(s) if s else None
@@ -927,12 +1006,21 @@ def series_video(series_id: int, preview: bool = False):
 
 @app.get("/api/series/{series_id}/sheet")
 def series_sheet(series_id: int):
+    _check_id(series_id, "ID de serie")
     s = series_scheduler.get(series_id)
     prefix = series_scheduler.VIDEO_PREFIX
     out_dir = series_scheduler.output_dir(s) if s else None
     sheet_re = re.compile(rf"{re.escape(prefix)}-\d{{4}}-\d{{2}}-\d{{2}}-youtube\.txt")
     sheets = (
-        sorted(p for p in out_dir.glob(f"{prefix}-*-youtube.txt") if sheet_re.fullmatch(p.name))
+        sorted(
+            (
+                p for p in out_dir.glob(f"{prefix}-*-youtube.txt")
+                if sheet_re.fullmatch(p.name)
+                and (safe_p := db.safe_child_path(out_dir, p)) is not None
+                and safe_p.is_file()
+            ),
+            key=lambda p: p.name,
+        )
         if out_dir
         else []
     )
@@ -944,7 +1032,7 @@ def series_sheet(series_id: int):
     guion = db.safe_child_path(out_dir, safe_sheet.with_name(safe_sheet.name.removesuffix("-youtube.txt") + "-guion.txt"))
     date_part = safe_sheet.name[len(prefix) + 1:len(prefix) + 11]
     return {**series_scheduler.read_sheet(safe_sheet), "date": date_part,
-            "script": guion.read_text(encoding="utf-8") if guion and guion.is_file() else ""}
+            "script": guion.read_text(encoding="utf-8-sig", errors="replace") if guion and guion.is_file() else ""}
 
 
 @app.get("/api/logs")
@@ -960,13 +1048,19 @@ def download_backup(request: Request):
     if (request.headers.get("sec-fetch-site") or "").lower() == "cross-site":
         raise HTTPException(403, "Solicitud cross-site no permitida")
     today_backup = db.BACKUP_DIR / time.strftime("autoshorts-%Y%m%d.db")
-    if not today_backup.is_file() or (time.time() - today_backup.stat().st_mtime) > 60:
+    if today_backup.is_symlink() or not today_backup.is_file() or (time.time() - today_backup.stat().st_mtime) > 60:
         db.backup()
-    backups = sorted(db.BACKUP_DIR.glob("autoshorts-*.db"))
+    backups = sorted(
+        (
+            p for p in db.BACKUP_DIR.glob("autoshorts-*.db")
+            if (safe_p := db.safe_child_path(db.BACKUP_DIR, p)) is not None
+            and safe_p.is_file()
+        ),
+        key=lambda p: p.name,
+    )
     if not backups:
         raise HTTPException(404)
-    latest = backups[-1]
-    safe_latest = db.safe_child_path(db.BACKUP_DIR, latest)
+    safe_latest = db.safe_child_path(db.BACKUP_DIR, backups[-1])
     if not safe_latest or not safe_latest.is_file():
         raise HTTPException(404)
     return FileResponse(safe_latest, filename=safe_latest.name)

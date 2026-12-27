@@ -2642,9 +2642,10 @@ class Core(unittest.TestCase):
         self.assertEqual(st_vid, 200)
         self.assertEqual(Path(main.series_video(sid, preview=True).path).read_bytes(), b"regular-mp4")
 
-        # app.js guards duplicate 0.00 thumbnail buttons
+        # app.js guards duplicate 0.00 and rounded-label thumbnail buttons
         js = (Path(main.STATIC) / "app.js").read_text(encoding="utf-8")
-        self.assertIn("...(dur > 0 ? [.2, .4, .6, .8]", js)
+        self.assertIn("const midMoments = dur >= 0.05", js)
+        self.assertIn("seenLabels.has(l)", js)
 
         # install.sh tracks ENV_PORT_SET and normalizes :: / [::] -> ::1
         sh_path = Path(main.__file__).resolve().parents[1] / "install.sh"
@@ -2654,6 +2655,1020 @@ class Core(unittest.TestCase):
             self.assertIn('HEALTH_PORT="${ENV_PORT:-8790}"', sh)
             self.assertIn('elif [ "${HEALTH_HOST}" = "::" ] || [ "${HEALTH_HOST}" = "[::]" ]; then', sh)
             self.assertIn('HEALTH_HOST="::1"', sh)
+
+    def test_round7_common_session_disables_redirects_by_default(self):
+        from app import common
+
+        s = common.session()
+        self.assertIsInstance(s, requests.Session)
+        seen = []
+
+        def fake_super_request(method, url, **kwargs):
+            seen.append((method, url, kwargs.get("allow_redirects")))
+            return "ok"
+
+        orig_req = requests.Session.request
+        requests.Session.request = lambda self, method, url, **kw: fake_super_request(method, url, **kw)
+        try:
+            s.get("https://example.com/g")
+            s.post("https://example.com/p")
+            s.put("https://example.com/u")
+            s.options("https://example.com/o")
+            s.request("DELETE", "https://example.com/d")
+            s.get("https://example.com/explicit", allow_redirects=True)
+        finally:
+            requests.Session.request = orig_req
+
+        self.assertEqual(
+            seen,
+            [
+                ("GET", "https://example.com/g", False),
+                ("POST", "https://example.com/p", False),
+                ("PUT", "https://example.com/u", False),
+                ("OPTIONS", "https://example.com/o", False),
+                ("DELETE", "https://example.com/d", False),
+                ("GET", "https://example.com/explicit", True),
+            ],
+        )
+
+    def test_round7_delete_after_days_and_max_attempts_and_bool_guards(self):
+        hdrs = {"content-type": "application/json", "x-autoshorts": "1"}
+        for bad in (
+            {"delete_after_days": 10**400},
+            {"delete_after_days": 36501},
+            {"delete_after_days": "36501"},
+            {"delete_after_days": "1_0"},
+            {"delete_after_days": "１０"},
+            {"delete_after_days": -1},
+            {"delete_after_days": True},
+            {"delete_after_days": 1.5},
+            {"max_attempts": "1_0"},
+            {"max_attempts": "５"},
+            {"max_attempts": 1.5},
+            {"max_attempts": True},
+            {"youtube_client_secret": True},
+            {"youtube_client_secret": 123},
+            {"meta_app_secret": False},
+        ):
+            st, _ = _asgi_request("POST", "/api/settings", headers=hdrs, body=json.dumps(bad).encode())
+            self.assertEqual(st, 400, f"Should reject {str(bad)[:80]}")
+
+        # Boundary values accepted
+        st_ok, _ = _asgi_request(
+            "POST", "/api/settings", headers=hdrs,
+            body=json.dumps({"delete_after_days": 36500, "max_attempts": 20}).encode(),
+        )
+        self.assertEqual(st_ok, 200)
+
+        # Worker maintenance clamps huge stored delete_after_days without OverflowError
+        orig_days = db.setting("delete_after_days")
+        orig_check = worker.check_youtube_published
+        orig_sync = worker.sync_account
+        orig_refresh = worker.tiktok.refresh
+        worker.check_youtube_published = lambda now=None: None
+        worker.sync_account = lambda a: False
+        worker.tiktok.refresh = lambda a: "tok"
+        try:
+            db.set_settings({"delete_after_days": str(10**400)})
+            worker.maintenance()
+            db.set_settings({"delete_after_days": "999999"})
+            worker.maintenance()
+        finally:
+            db.set_settings({"delete_after_days": orig_days})
+            worker.check_youtube_published = orig_check
+            worker.sync_account = orig_sync
+            worker.tiktok.refresh = orig_refresh
+
+        # patch_account name, patch_post title, save_template title bool guards
+        acc_id, tid = make_post("youtube")
+        post_id = db.one("SELECT post_id FROM targets WHERE id=?", (tid,))["post_id"]
+        for bad_name in (True, False, 123):
+            st, _ = _asgi_request("PATCH", f"/api/accounts/{acc_id}", headers=hdrs, body=json.dumps({"name": bad_name}).encode())
+            self.assertEqual(st, 400)
+            st, _ = _asgi_request("PATCH", f"/api/posts/{post_id}", headers=hdrs, body=json.dumps({"title": bad_name}).encode())
+            self.assertEqual(st, 400)
+        st_tpl_bool, _ = _asgi_request(
+            "POST", "/api/templates", headers=hdrs,
+            body=json.dumps({"name": "BoolTitle", "title": True}).encode(),
+        )
+        self.assertEqual(st_tpl_bool, 400)
+
+        # AUTOSHORTS_MAX_UPLOAD_MB="" defaults cleanly to 1024 MB in main module formula
+        for empty_val in ("", "   ", None):
+            parsed_mb = max(1, int((empty_val or "").strip() or "1024"))
+            self.assertEqual(parsed_mb, 1024)
+        self.assertEqual(main.MAX_UPLOAD_BYTES, 1024 * 1024 * 1024)
+
+    def test_round7_redaction_code_and_delims_and_auth_comma(self):
+        # code= / code%3D reusing _consume_kv_value()
+        cases = [
+            ("cb?code=[REDACTED]SUFFIX&state=ok", "SUFFIX", "cb?code=[REDACTED]&state=ok"),
+            ("cb?code%3D[REDACTED]SUFFIX2&state=ok", "SUFFIX2", "cb?code%3D[REDACTED]&state=ok"),
+            ('code="MY_SECRET_CODE"', "MY_SECRET_CODE", 'code="[REDACTED]"'),
+            ("code='MY_SINGLE_CODE'", "MY_SINGLE_CODE", "code='[REDACTED]'"),
+            ('access_token=[REDACTED]"REAL"', "REAL", "access_token=[REDACTED]"),
+            ("access_token=[REDACTED]'REAL2'", "REAL2", "access_token=[REDACTED]"),
+            ("access_token=[REDACTED])REAL3", "REAL3", "access_token=[REDACTED]"),
+            (r"access_token=[REDACTED]\REAL4", "REAL4", "access_token=[REDACTED]"),
+            ('Bearer [REDACTED]"B_REAL"', "B_REAL", "Bearer [REDACTED]"),
+            ('Authorization: [REDACTED], response="MY_RESP"', "MY_RESP", "Authorization: [REDACTED]"),
+            ("access_token=[REDACTED], other=1", "NEVER", "access_token=[REDACTED], other=1"),
+        ]
+        for raw, leak, expected in cases:
+            red = app_secrets.redact(raw)
+            self.assertNotIn(leak, red, f"Leaked {leak!r} in {red!r} from {raw!r}")
+            self.assertEqual(red, expected, f"Mismatch for {raw!r}: got {red!r}")
+
+    def test_round7_platform_modules_loads_dict(self):
+        from app import youtube
+
+        # Non-dict JSON in options / resume does not raise AttributeError in any platform module
+        yt_title, yt_desc, yt_tags = youtube.format_title_description(
+            {"title": "Hi", "description": "D", "options": "[]", "tags": "a"},
+        )
+        self.assertIn("Hi", yt_title)
+        self.assertIn("#a", yt_desc)
+        self.assertEqual(yt_tags, ["a"])
+
+        # youtube.upload handles non-dict options
+        yt_acc, yt_tid = make_post("youtube")
+        yt_t, yt_post, yt_a = worker._load(yt_tid)
+        orig_ys, orig_yt = youtube.session, youtube.access_token
+        youtube.access_token = lambda ac: "tok"
+
+        class StopPost:
+            def post(self, *a, **kw):
+                raise RuntimeError("stopped-after-opts")
+
+        youtube.session = lambda: StopPost()
+        try:
+            with self.assertRaisesRegex(RuntimeError, "stopped-after-opts"):
+                youtube.upload(yt_a, yt_post | {"options": "[]"}, yt_t, lambda f: None)
+        finally:
+            youtube.session, youtube.access_token = orig_ys, orig_yt
+
+        # tiktok.upload handles non-dict options
+        _, tt_tid = make_post("tiktok")
+        _, tt_post, tt_a = worker._load(tt_tid)
+        orig_tt_tok, orig_tt_ci = tiktok.access_token, tiktok.creator_info
+        tiktok.access_token = lambda ac: "tok"
+        tiktok.creator_info = lambda t: (_ for _ in ()).throw(RuntimeError("tt-after-opts"))
+        try:
+            with self.assertRaisesRegex(RuntimeError, "tt-after-opts"):
+                tiktok.upload(tt_a, tt_post | {"options": "123"}, {"id": tt_tid}, lambda f: None)
+        finally:
+            tiktok.access_token, tiktok.creator_info = orig_tt_tok, orig_tt_ci
+
+        # instagram.upload & facebook.upload handle non-dict options and resume
+        _, ig_tid = make_post("instagram")
+        ig_t, ig_post, ig_a = worker._load(ig_tid)
+        _, fb_tid = make_post("facebook")
+        fb_t, fb_post, fb_a = worker._load(fb_tid)
+        orig_mp = meta.post
+        meta.post = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("meta-after-opts"))
+        try:
+            with self.assertRaisesRegex(RuntimeError, "meta-after-opts"):
+                instagram.upload(ig_a, ig_post | {"options": "[]"}, ig_t | {"resume": "123"}, lambda f: None)
+            with self.assertRaisesRegex(RuntimeError, "meta-after-opts"):
+                facebook.upload(fb_a, fb_post | {"options": "null", "duration": 10}, fb_t | {"resume": "[]"}, lambda f: None)
+        finally:
+            meta.post = orig_mp
+
+    def test_round7_route_ids_and_create_post_account_ids_bounded(self):
+        big = str(10**25)
+        hdrs = {"content-type": "application/json", "x-autoshorts": "1"}
+        routes = [
+            ("PATCH", f"/api/accounts/{big}", hdrs, b"{}"),
+            ("POST", f"/api/accounts/{big}/sync", hdrs, b"{}"),
+            ("DELETE", f"/api/accounts/{big}", hdrs, b""),
+            ("PATCH", f"/api/posts/{big}", hdrs, b"{}"),
+            ("POST", f"/api/posts/{big}/now", hdrs, b"{}"),
+            ("DELETE", f"/api/posts/{big}", hdrs, b""),
+            ("POST", f"/api/targets/{big}/remote", hdrs, b"{}"),
+            ("GET", f"/api/posts/{big}/frame", {}, b""),
+            ("POST", f"/api/posts/{big}/thumbnail", hdrs, b'{"at":"start"}'),
+            ("POST", f"/api/targets/{big}/retry", hdrs, b"{}"),
+            ("POST", f"/api/targets/{big}/cancel", hdrs, b"{}"),
+            ("GET", f"/video/{big}", {}, b""),
+            ("DELETE", f"/api/templates/{big}", hdrs, b""),
+            ("GET", f"/api/series/{big}", {}, b""),
+            ("PATCH", f"/api/series/{big}", hdrs, b"{}"),
+            ("DELETE", f"/api/series/{big}", hdrs, b""),
+            ("POST", f"/api/series/{big}/run", hdrs, b"{}"),
+            ("GET", f"/api/series/{big}/video", {}, b""),
+            ("GET", f"/api/series/{big}/sheet", {}, b""),
+            ("GET", "/api/series/0", {}, b""),
+            ("GET", "/api/series/-5", {}, b""),
+        ]
+        for method, path, h, body in routes:
+            st, _ = _asgi_request(method, path, headers=h, body=body)
+            self.assertEqual(st, 400, f"Expected 400 for {method} {path}, got {st}")
+
+        # create_post rejects out-of-range account_ids with 400
+        boundary = "----autoshorts-r7"
+        mp = (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"account_ids\"\r\n\r\n{big}\r\n"
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"ok.mp4\"\r\n"
+            f"Content-Type: video/mp4\r\n\r\n0123\r\n--{boundary}--\r\n"
+        ).encode()
+        st_cp, _ = _asgi_request(
+            "POST", "/api/posts",
+            headers={"content-type": f"multipart/form-data; boundary={boundary}", "x-autoshorts": "1"},
+            body=mp,
+        )
+        self.assertEqual(st_cp, 400)
+
+    def test_round7_youtube_range_bounds_and_stalled_308_cap(self):
+        from app import youtube
+
+        self.assertEqual(youtube._parse_range_offset("bytes=0-999", 100), 0)
+        self.assertEqual(youtube._parse_range_offset("bytes=0-100", 100), 0)
+        self.assertEqual(youtube._parse_range_offset("bytes=10-5", 100), 0)
+        self.assertEqual(youtube._parse_range_offset("bytes=0-99", 100), 100)
+        self.assertEqual(youtube._parse_range_offset("bytes=0-98", 100), 99)
+
+        # upload() stops after 3 consecutive non-advancing 308 responses
+        acc_id, tid = make_post("youtube")
+        db.update("accounts", acc_id, access_token="ya", token_expires_at=time.time() + 3600)
+        t, post, acc = worker._load(tid)
+
+        class FakeResp:
+            def __init__(self, code, headers=None):
+                self.status_code, self.headers, self.text = code, headers or {}, ""
+
+            def json(self):
+                return {}
+
+        class StalledSess:
+            def __init__(self):
+                self.puts = 0
+
+            def post(self, *a, **kw):
+                return FakeResp(200, {"Location": "https://www.googleapis.com/upload/youtube/v3/videos?upload_id=s308"})
+
+            def put(self, *a, **kw):
+                self.puts += 1
+                return FakeResp(308, {"Range": "bytes=0-999"})
+
+        sess = StalledSess()
+        orig_sess = youtube.session
+        youtube.session = lambda: sess
+        try:
+            with self.assertRaisesRegex(RuntimeError, "no avanza"):
+                youtube.upload(acc, post, t | {"resume": None}, lambda _: None)
+        finally:
+            youtube.session = orig_sess
+        self.assertEqual(sess.puts, 3)
+
+    def test_round7_scheduler_errors_read_sheet_symlinks_series_config_and_ui(self):
+        # read_sheet strips UTF-8 BOM and ignores U+2028/U+2029 as line breaks
+        bom_sheet = Path(tempfile.gettempdir()) / f"r7-sheet-{time.time_ns()}.txt"
+        try:
+            bom_sheet.write_bytes("\ufeffTÍTULO\r\nHola\u2028mundo\nDESCRIPCIÓN\rL1\u2029L2\r\n".encode("utf-8"))
+            parsed = series_scheduler.read_sheet(bom_sheet)
+            self.assertEqual(parsed["TÍTULO"], "Hola\u2028mundo")
+            self.assertEqual(parsed["DESCRIPCIÓN"], "L1\u2029L2")
+        finally:
+            bom_sheet.unlink(missing_ok=True)
+
+        # run_series() error path does not mutate last_attempt_at or last_run_date when queue=False or test=True
+        sid = db.x(
+            "INSERT INTO series(name, kind, enabled, country, language, timezone, publish_time, prepare_minutes, "
+            "weekdays, account_ids, options, content, status, last_run_date, last_attempt_at, created_at, updated_at) "
+            "VALUES('R7Err', 'daily_series', 0, 'ES', 'es', 'Europe/Madrid', '09:00', 30, '0,1,2,3,4,5,6', "
+            "'[]', '{}', '{}', 'paused', '2026-01-01', 42.0, ?, ?)",
+            (time.time(), time.time()),
+        )
+        orig_gen = series_scheduler._generate
+        try:
+            series_scheduler._generate = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom error"))
+            series_scheduler.run_series(sid, threading.Event(), queue=False, test=False)
+            s1 = series_scheduler.get(sid)
+            self.assertEqual((s1["last_attempt_at"], s1["last_run_date"], s1["status"]), (42.0, "2026-01-01", "error"))
+
+            series_scheduler._generate = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("Connection refused"))
+            series_scheduler.run_series(sid, threading.Event(), queue=True, test=True)
+            s2 = series_scheduler.get(sid)
+            self.assertEqual((s2["last_attempt_at"], s2["last_run_date"], s2["status"]), (42.0, "2026-01-01", "error"))
+        finally:
+            series_scheduler._generate = orig_gen
+
+        # series_sheet() and download_backup() skip broken symlinks before sorting
+        out_dir = series_scheduler.output_dir(series_scheduler.get(sid))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        good_sheet = out_dir / f"{series_scheduler.VIDEO_PREFIX}-2026-12-20-youtube.txt"
+        good_sheet.write_text("TÍTULO\nGood\nDESCRIPCIÓN\nDesc\n", encoding="utf-8")
+        broken_sheet = out_dir / f"{series_scheduler.VIDEO_PREFIX}-2026-12-31-youtube.txt"
+        if broken_sheet.exists() or broken_sheet.is_symlink():
+            broken_sheet.unlink()
+        broken_sheet.symlink_to("/nonexistent/r7-missing-sheet.txt")
+        self.assertEqual(main.series_sheet(sid)["TÍTULO"], "Good")
+
+        db.backup()
+        broken_bk = db.BACKUP_DIR / "autoshorts-20991231.db"
+        if broken_bk.exists() or broken_bk.is_symlink():
+            broken_bk.unlink()
+        broken_bk.symlink_to("/nonexistent/r7-missing-backup.db")
+        try:
+            st_bk, _ = _asgi_request("GET", "/api/backup")
+            self.assertEqual(st_bk, 200)
+        finally:
+            broken_bk.unlink(missing_ok=True)
+
+        # validate_series() rejects yt_tags list and int/float weekdays; None clears yt_tags
+        cur = series_scheduler.get(sid)
+        with self.assertRaises(ValueError):
+            series_config.validate_series({"options": {"yt_tags": ["a", "b"]}}, cur)
+        with self.assertRaises(ValueError):
+            series_config.validate_series({"options": {"yt_tags": 123}}, cur)
+        cleaned = series_config.validate_series({"options": {"yt_tags": "uno, dos"}}, cur)
+        self.assertEqual(db.loads_dict(cleaned["options"])["yt_tags"], "uno, dos")
+        cleared = series_config.validate_series({"options": {"yt_tags": None}}, cur | {"options": {"yt_tags": "old"}})
+        self.assertNotIn("yt_tags", db.loads_dict(cleared["options"]))
+        for bad_wd in (1, 1.5, True):
+            with self.assertRaises(ValueError):
+                series_config.validate_series({"weekdays": bad_wd}, cur)
+
+        # install.sh trims whitespace-only ENV_PORT and ENV_HOST
+        sh_path = Path(main.__file__).resolve().parents[1] / "install.sh"
+        if sh_path.is_file():
+            sh = sh_path.read_text(encoding="utf-8")
+            self.assertIn('ENV_PORT="${ENV_PORT#"${ENV_PORT%%[![:space:]]*}"}"', sh)
+            self.assertIn('ENV_HOST="${ENV_HOST#"${ENV_HOST%%[![:space:]]*}"}"', sh)
+
+        # app.js checks for Round 7 & Round 8 UI fixes
+        js = (Path(main.STATIC) / "app.js").read_text(encoding="utf-8")
+        self.assertIn("if (!S) return toast(", js)
+        self.assertIn('synced > 0 && allRemoteOk ? "Guardado y actualizado en YouTube" : "Guardado"', js)
+        self.assertIn("dur >= 0.05", js)
+        self.assertIn("seenLabels.has(l)", js)
+        self.assertIn("const isRunning = !!(SE.running || SE.status === \"running\");", js)
+        self.assertIn('["error", "preview", "queued"].includes(SE.status)', js)
+        self.assertIn("SE.running = true; SE.status = \"running\";", js)
+        self.assertIn("SE.running = !!s.running; SE.status = s.status;", js)
+        self.assertIn("if (!CAT || !S) return;", js)
+        self.assertIn('b.tags !== (p.tags || "")', js)
+        self.assertIn('.includes("Miniatura no aplicada")', js)
+        self.assertIn("if (s.running || s.status === \"running\")", js)
+
+    def test_round8_redaction_auth_comma_kv_params(self):
+        cases = [
+            ('Authorization: Digest [REDACTED], response="MY_RESP1"', ("MY_RESP1",), "Authorization: Digest [REDACTED]"),
+            ('Authorization: Digest username=[REDACTED], response="MY_RESP2"', ("MY_RESP2",), "Authorization: Digest [REDACTED]"),
+            ('Authorization: Digest username="alice", nonce=[REDACTED], response="MY_RESP3"', ("alice", "MY_RESP3"), "Authorization: Digest [REDACTED]"),
+            ("Authorization: AWS4-HMAC-SHA256 [REDACTED], SignedHeaders=host, Signature=SIG_LEAK4", ("SIG_LEAK4",), "Authorization: AWS4-HMAC-SHA256 [REDACTED]"),
+            ("Authorization: Custom tok1, sig=SIG_LEAK5, opaque=\"OP_LEAK5\"", ("tok1", "SIG_LEAK5", "OP_LEAK5"), "Authorization: Custom [REDACTED]"),
+            ('Authorization: Custom "tok2", sig="SIG_LEAK6"', ("tok2", "SIG_LEAK6"), 'Authorization: Custom "[REDACTED]"'),
+            ('Authorization: "tok3", sig="SIG_LEAK7"', ("tok3", "SIG_LEAK7"), 'Authorization: "[REDACTED]"'),
+            ("Authorization: rawtok4, response=RESP_LEAK8", ("rawtok4", "RESP_LEAK8"), "Authorization: [REDACTED]"),
+            ("Authorization: [REDACTED]EXTRA, response=RESP_LEAK9", ("EXTRA", "RESP_LEAK9"), "Authorization: [REDACTED]"),
+        ]
+        for raw, leaks, expected in cases:
+            red = app_secrets.redact(raw)
+            for leak in leaks:
+                self.assertNotIn(leak, red, f"Leaked {leak!r} in {red!r} from {raw!r}")
+            self.assertEqual(red, expected, f"Mismatch for {raw!r}: got {red!r}")
+
+        # Prose and non-auth kv [REDACTED] followed by unrelated param stay intact
+        prose = "Basic info about OAuth flow stays intact."
+        self.assertEqual(app_secrets.redact(prose), prose)
+        self.assertEqual(app_secrets.redact("access_token=[REDACTED], other=1"), "access_token=[REDACTED], other=1")
+
+    def test_round8_yt_tags_validation_and_format_guard(self):
+        from app import youtube
+        hdrs = {"content-type": "application/json", "x-autoshorts": "1"}
+        acc_id, tid = make_post("youtube")
+        post_id = db.one("SELECT post_id FROM targets WHERE id=?", (tid,))["post_id"]
+
+        # create_post rejects non-str/non-None yt_tags and pops None
+        boundary = "----autoshorts-r8"
+
+        def mp(opts_json):
+            return (
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"account_ids\"\r\n\r\n{acc_id}\r\n"
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"options\"\r\n\r\n{opts_json}\r\n"
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"t.mp4\"\r\n"
+                f"Content-Type: video/mp4\r\n\r\n0123\r\n--{boundary}--\r\n"
+            ).encode()
+
+        mp_hdrs = {"content-type": f"multipart/form-data; boundary={boundary}", "x-autoshorts": "1"}
+        for bad in ('{"yt_tags": ["a", "b"]}', '{"yt_tags": 123}', '{"yt_tags": true}'):
+            st, _ = _asgi_request("POST", "/api/posts", headers=mp_hdrs, body=mp(bad))
+            self.assertEqual(st, 400, bad)
+        st_null, raw_null = _asgi_request("POST", "/api/posts", headers=mp_hdrs, body=mp('{"yt_tags": null}'))
+        self.assertEqual(st_null, 200)
+        created_id = json.loads(raw_null)["id"]
+        self.assertNotIn("yt_tags", db.loads_dict(db.one("SELECT options FROM posts WHERE id=?", (created_id,))["options"]))
+
+        # patch_post rejects non-str yt_tags and pops None
+        for bad in (["a"], 123, True, {"k": "v"}):
+            st, _ = _asgi_request(
+                "PATCH", f"/api/posts/{post_id}", headers=hdrs,
+                body=json.dumps({"options": {"yt_tags": bad}}).encode(),
+            )
+            self.assertEqual(st, 400, repr(bad))
+        db.update("posts", post_id, options=json.dumps({"yt_tags": "old"}))
+        st_pop, _ = _asgi_request(
+            "PATCH", f"/api/posts/{post_id}", headers=hdrs,
+            body=json.dumps({"options": {"yt_tags": None}}).encode(),
+        )
+        self.assertEqual(st_pop, 200)
+        self.assertNotIn("yt_tags", db.loads_dict(db.one("SELECT options FROM posts WHERE id=?", (post_id,))["options"]))
+
+        # youtube.format_title_description ignores non-str yt_tags safely
+        _, _, tags = youtube.format_title_description({"title": "T", "tags": "one"}, opts={"yt_tags": ["bad"]})
+        self.assertEqual(tags, ["one"])
+        _, _, tags2 = youtube.format_title_description({"title": "T", "tags": "one"}, opts={"yt_tags": 42})
+        self.assertEqual(tags2, ["one"])
+
+    def test_round8_youtube_range_anchor_offset_ge_size_and_empty_or_truncated(self):
+        from app import youtube
+
+        # Anchored Range parsing rejects non-zero start
+        self.assertEqual(youtube._parse_range_offset("bytes=50-100", 1000), 0)
+        self.assertEqual(youtube._parse_range_offset("prefix bytes=0-50", 1000), 0)
+        self.assertEqual(youtube._parse_range_offset("  bytes=0-50", 1000), 51)
+
+        class FakeResp:
+            def __init__(self, code, headers=None, data=None):
+                self.status_code, self.headers, self._data, self.text = code, headers or {}, data or {}, ""
+
+            def json(self):
+                return self._data
+
+        class OffsetSess:
+            def __init__(self, put_resps):
+                self.put_resps = list(put_resps)
+                self.posts = 0
+
+            def post(self, *a, **kw):
+                self.posts += 1
+                return FakeResp(200, {"Location": "https://www.googleapis.com/upload/fresh-r8"})
+
+            def put(self, *a, **kw):
+                return self.put_resps.pop(0)
+
+        url = "https://www.googleapis.com/upload/youtube/v3/videos?upload_id=r8"
+        # _query_offset returns None when offset >= size instead of raising in a loop
+        self.assertIsNone(youtube._query_offset(OffsetSess([FakeResp(308, {"Range": "bytes=0-99"})]), url, "t", 100))
+
+        # upload() clears stale resume when offset >= size and starts a fresh upload
+        acc_id, tid = make_post("youtube")
+        db.update("accounts", acc_id, access_token="ya", token_expires_at=time.time() + 3600)
+        db.update("targets", tid, resume=url)
+        t, post, acc = worker._load(tid)
+        size = Path(post["video_path"]).stat().st_size
+        sess = OffsetSess([
+            FakeResp(308, {"Range": f"bytes=0-{size - 1}"}),
+            FakeResp(200, data={"id": "fresh_r8_vid"}),
+        ])
+        orig_sess = youtube.session
+        youtube.session = lambda: sess
+        try:
+            vid, _ = youtube.upload(acc, post, t, lambda _: None)
+        finally:
+            youtube.session = orig_sess
+        self.assertEqual(vid, "fresh_r8_vid")
+        self.assertEqual(sess.posts, 1)
+        self.assertIsNone(db.one("SELECT resume FROM targets WHERE id=?", (tid,))["resume"])
+
+        # Zero-byte video rejected with PermanentError on both YouTube and TikTok
+        empty_vid = db.VIDEOS_DIR / f"empty-r8-{time.time_ns()}.mp4"
+        empty_vid.write_bytes(b"")
+        try:
+            with self.assertRaises(PermanentError):
+                youtube.upload(acc, post | {"video_path": str(empty_vid)}, t | {"resume": None}, lambda _: None)
+            _, tt_tid = make_post("tiktok")
+            tt_t, tt_post, tt_acc = worker._load(tt_tid)
+            db.update("accounts", tt_acc["id"], access_token="ta", token_expires_at=time.time() + 3600)
+            tt_acc["access_token"], tt_acc["token_expires_at"] = "ta", time.time() + 3600
+            with self.assertRaises(PermanentError):
+                tiktok.upload(tt_acc, tt_post | {"video_path": str(empty_vid)}, tt_t, lambda _: None)
+        finally:
+            empty_vid.unlink(missing_ok=True)
+
+        # Truncated video file during YouTube PUT loop aborts cleanly
+        trunc_vid = db.VIDEOS_DIR / f"trunc-r8-{time.time_ns()}.mp4"
+        trunc_vid.write_bytes(b"0" * 100)
+        orig_sess = youtube.session
+
+        class TruncSess:
+            def post(self, *a, **kw):
+                return FakeResp(200, {"Location": "https://www.googleapis.com/upload/trunc-r8"})
+
+            def put(self, *a, **kw):
+                trunc_vid.write_bytes(b"0" * 5)
+                return FakeResp(308, {"Range": "bytes=0-9"})
+
+        youtube.session = lambda: TruncSess()
+        try:
+            with self.assertRaisesRegex(RuntimeError, "truncado"):
+                youtube.upload(acc, post | {"video_path": str(trunc_vid)}, t | {"resume": None}, lambda _: None)
+        finally:
+            youtube.session = orig_sess
+            trunc_vid.unlink(missing_ok=True)
+
+    def test_round8_get_series_running_and_preview_net_error_and_meta_nondict_error(self):
+        # get_series() includes running=True when status=='running' or in RUNNING
+        sid = db.x(
+            "INSERT INTO series(name, kind, enabled, country, language, timezone, publish_time, prepare_minutes, "
+            "weekdays, account_ids, options, content, status, last_run_date, last_attempt_at, created_at, updated_at) "
+            "VALUES('R8Run', 'daily_series', 0, 'ES', 'es', 'Europe/Madrid', '09:00', 30, '0,1,2,3,4,5,6', "
+            "'[]', '{}', '{}', 'paused', '2026-01-01', 42.0, ?, ?)",
+            (time.time(), time.time()),
+        )
+        st, raw = _asgi_request("GET", f"/api/series/{sid}")
+        self.assertEqual(st, 200)
+        self.assertFalse(json.loads(raw)["running"])
+
+        with series_scheduler._running_lock:
+            series_scheduler.RUNNING[sid] = True
+        try:
+            st_r, raw_r = _asgi_request("GET", f"/api/series/{sid}")
+            self.assertEqual(st_r, 200)
+            self.assertTrue(json.loads(raw_r)["running"])
+        finally:
+            with series_scheduler._running_lock:
+                series_scheduler.RUNNING.pop(sid, None)
+
+        # Manual preview network error sets status='error' (not 'waiting')
+        orig_gen = series_scheduler._generate
+        try:
+            series_scheduler._generate = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("Connection timed out"))
+            series_scheduler.run_series(sid, threading.Event(), queue=False, test=False)
+            s_prev = series_scheduler.get(sid)
+            self.assertEqual(s_prev["status"], "error")
+            self.assertNotIn("se reintenta cada 3 minutos", s_prev["message"])
+            self.assertEqual(s_prev["last_attempt_at"], 42.0)
+
+            # Scheduled run network error still sets status='waiting' with retry message
+            from datetime import timedelta
+            future_pub = datetime.now(ZoneInfo("Europe/Madrid")) + timedelta(hours=2)
+            series_scheduler.run_series(sid, threading.Event(), day=future_pub.date(), publish_at=future_pub, queue=True, test=False)
+            s_sched = series_scheduler.get(sid)
+            self.assertEqual(s_sched["status"], "waiting")
+            self.assertIn("se reintenta cada 3 minutos", s_sched["message"])
+        finally:
+            series_scheduler._generate = orig_gen
+
+        # meta.check() handles non-dict error field cleanly
+        class BadErrResp:
+            def __init__(self, status_code, payload, text=""):
+                self.status_code, self._payload, self.text = status_code, payload, text
+
+            def json(self):
+                return self._payload
+
+        with self.assertRaisesRegex(PermanentError, "plain string boom"):
+            meta.check(BadErrResp(400, {"error": "plain string boom"}), "meta str")
+        with self.assertRaisesRegex(PermanentError, "raw fallback"):
+            meta.check(BadErrResp(400, {"error": None}, text="raw fallback"), "meta null")
+
+    def test_round8_scalar_guards_sheet_encoding_backup_symlink_post_now_404_and_upload_mb(self):
+        hdrs = {"content-type": "application/json", "x-autoshorts": "1"}
+        _, tid = make_post("youtube")
+        post_id = db.one("SELECT post_id FROM targets WHERE id=?", (tid,))["post_id"]
+
+        # patch_post rejects non-str/non-None for description/tags/captions, allows None
+        for k in ("description", "tags", "tiktok_caption", "instagram_caption", "facebook_caption"):
+            for bad in (123, True, 1.5):
+                st, _ = _asgi_request("PATCH", f"/api/posts/{post_id}", headers=hdrs, body=json.dumps({k: bad}).encode())
+                self.assertEqual(st, 400, f"{k}={bad!r}")
+            st_ok, _ = _asgi_request("PATCH", f"/api/posts/{post_id}", headers=hdrs, body=json.dumps({k: None}).encode())
+            self.assertEqual(st_ok, 200, f"{k}=None")
+
+        # save_settings boolean toggles accept bool / "0" / "1" and reject invalid; string keys reject scalars
+        st_b, _ = _asgi_request(
+            "POST", "/api/settings", headers=hdrs,
+            body=json.dumps({"youtube_add_shorts_tag": False, "tiktok_private_fallback": "1"}).encode(),
+        )
+        self.assertEqual(st_b, 200)
+        self.assertEqual(db.setting("youtube_add_shorts_tag"), "0")
+        self.assertEqual(db.setting("tiktok_private_fallback"), "1")
+        for bad_s in (
+            {"youtube_add_shorts_tag": "yes"},
+            {"tiktok_private_fallback": 2},
+            {"slots": 1200},
+            {"app_link": True},
+            {"public_url": 8790},
+            {"meta_graph_version": 26.0},
+        ):
+            st_bad, _ = _asgi_request("POST", "/api/settings", headers=hdrs, body=json.dumps(bad_s).encode())
+            self.assertEqual(st_bad, 400, bad_s)
+
+        # POST /api/posts/{post_id}/now returns 404 when missing
+        st_now_404, _ = _asgi_request("POST", "/api/posts/999999/now", headers=hdrs)
+        self.assertEqual(st_now_404, 404)
+
+        # _parse_max_upload_mb()
+        self.assertEqual(main._parse_max_upload_mb(None), 1024)
+        self.assertEqual(main._parse_max_upload_mb(""), 1024)
+        self.assertEqual(main._parse_max_upload_mb("   "), 1024)
+        self.assertEqual(main._parse_max_upload_mb("512"), 512)
+        for bad_mb in ("0", "-5", "1_0", "abc", "１０", "1.5"):
+            with self.assertRaises(ValueError, msg=bad_mb):
+                main._parse_max_upload_mb(bad_mb)
+
+        # series_sheet() & read_sheet() handle UTF-8 BOM and invalid UTF-8 bytes
+        sid = db.x(
+            "INSERT INTO series(name, kind, enabled, country, language, timezone, publish_time, prepare_minutes, "
+            "weekdays, account_ids, options, content, status, created_at, updated_at) "
+            "VALUES('R8Enc', 'daily_series', 0, 'ES', 'es', 'Europe/Madrid', '09:00', 30, '0,1,2,3,4,5,6', "
+            "'[]', '{}', '{}', 'paused', ?, ?)",
+            (time.time(), time.time()),
+        )
+        out_dir = series_scheduler.output_dir(series_scheduler.get(sid))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        sh = out_dir / f"{series_scheduler.VIDEO_PREFIX}-2026-12-21-youtube.txt"
+        guion = out_dir / f"{series_scheduler.VIDEO_PREFIX}-2026-12-21-guion.txt"
+        sh.write_bytes(b"\xef\xbb\xbfT\xc3\x8dTULO\nOk \xff\nDESCRIPCI\xc3\x93N\nDesc \xfe\n")
+        guion.write_bytes(b"\xef\xbb\xbfGuion \xff")
+        data = main.series_sheet(sid)
+        self.assertIn("Ok", data["TÍTULO"])
+        self.assertIn("\ufffd", data["TÍTULO"])
+        self.assertTrue(data["script"].startswith("Guion "))
+        self.assertIn("\ufffd", data["script"])
+
+        # download_backup() replaces a symlink at today's backup path
+        db.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        today_bk = db.BACKUP_DIR / time.strftime("autoshorts-%Y%m%d.db")
+        decoy = db.DATA_DIR / "decoy-r8.db"
+        decoy.write_bytes(b"DECOY_BYTES")
+        if today_bk.exists() or today_bk.is_symlink():
+            today_bk.unlink()
+        today_bk.symlink_to(decoy)
+        st_bk, bk_bytes = _asgi_request("GET", "/api/backup")
+        self.assertEqual(st_bk, 200)
+        self.assertFalse(today_bk.is_symlink())
+        self.assertNotIn(b"DECOY_BYTES", bk_bytes)
+        decoy.unlink(missing_ok=True)
+
+    def test_round9_meta_zero_byte_guard_before_remote_post(self):
+        empty_vid = db.VIDEOS_DIR / f"empty-r9-{time.time_ns()}.mp4"
+        empty_vid.write_bytes(b"")
+        self.addCleanup(empty_vid.unlink, missing_ok=True)
+
+        _, ig_tid = make_post("instagram")
+        ig_t, ig_post, ig_acc = worker._load(ig_tid)
+        _, fb_tid = make_post("facebook")
+        fb_t, fb_post, fb_acc = worker._load(fb_tid)
+
+        calls = []
+        orig_post = meta.post
+        orig_get = meta.get
+        meta.post = lambda *a, **kw: calls.append(("post", a))
+        meta.get = lambda *a, **kw: calls.append(("get", a))
+        self.addCleanup(setattr, meta, "post", orig_post)
+        self.addCleanup(setattr, meta, "get", orig_get)
+
+        with self.assertRaises(PermanentError):
+            instagram.upload(ig_acc, ig_post | {"video_path": str(empty_vid)}, ig_t | {"resume": None}, lambda _: None)
+        with self.assertRaises(PermanentError):
+            facebook.upload(fb_acc, fb_post | {"video_path": str(empty_vid), "duration": 10}, fb_t | {"resume": None}, lambda _: None)
+        self.assertEqual(calls, [])
+
+        with self.assertRaises(PermanentError):
+            meta.rupload("https://rupload.facebook.com/ig-api-upload/v26.0/123", "tok", str(empty_vid), 0, lambda _: None, "r9")
+
+    def test_round9_redaction_mid_redacted_space_kv_and_unquoted_chars(self):
+        cases = [
+            (
+                'Authorization: Digest username="alice", [REDACTED], response="SECRET_R9A"',
+                ("alice", "SECRET_R9A"),
+                "Authorization: Digest [REDACTED]",
+            ),
+            (
+                'Authorization: Custom "tok1" sig="SECRET_R9B" nonce=NONCE_R9B',
+                ("tok1", "SECRET_R9B", "NONCE_R9B"),
+                'Authorization: Custom "[REDACTED]"',
+            ),
+            (
+                "Authorization: [REDACTED] response=SECRET_R9C",
+                ("SECRET_R9C",),
+                "Authorization: [REDACTED]",
+            ),
+            (
+                "Authorization: Digest username=alice', response=SECRET_R9D",
+                ("alice", "SECRET_R9D"),
+                "Authorization: Digest [REDACTED]",
+            ),
+            (
+                "Authorization: Digest realm=x&y=1, response=SECRET_R9E",
+                ("x&y=1", "SECRET_R9E"),
+                "Authorization: Digest [REDACTED]",
+            ),
+        ]
+        for raw, leaks, expected in cases:
+            red = app_secrets.redact(raw)
+            for leak in leaks:
+                self.assertNotIn(leak, red, f"Leaked {leak!r} in {red!r} from {raw!r}")
+            self.assertEqual(red, expected, f"Mismatch for {raw!r}: got {red!r}")
+        prose = "Ordinary prose after Digest [REDACTED] stays untouched."
+        self.assertEqual(app_secrets.redact(prose), prose)
+
+    def test_round9_youtube_range_anchor_end(self):
+        from app import youtube
+        self.assertEqual(youtube._parse_range_offset("bytes=0-99abc", 1000), 0)
+        self.assertEqual(youtube._parse_range_offset("bytes=0-99 trailing", 1000), 0)
+        self.assertEqual(youtube._parse_range_offset("  bytes=0-99  ", 1000), 100)
+
+    def test_round9_tiktok_truncated_read_guard(self):
+        _, tid = make_post("tiktok")
+        t, post, acc = worker._load(tid)
+        vid = db.VIDEOS_DIR / f"trunc-tt-r9-{time.time_ns()}.mp4"
+        vid.write_bytes(b"0" * 100)
+        self.addCleanup(vid.unlink, missing_ok=True)
+
+        class ShortReader:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def seek(self, offset):
+                return offset
+
+            def read(self, n):
+                return b"0" * 10
+
+        orig_tok, orig_ci, orig_post, orig_open = tiktok.access_token, tiktok.creator_info, tiktok._post, open
+        tiktok.access_token = lambda ac: "tok"
+        tiktok.creator_info = lambda tok: {"privacy_level_options": ["SELF_ONLY"], "max_video_post_duration_sec": 60}
+        tiktok._post = lambda *a, **kw: {"upload_url": "https://upload.tiktok.example/r9", "publish_id": "pub_r9"}
+        self.addCleanup(setattr, tiktok, "access_token", orig_tok)
+        self.addCleanup(setattr, tiktok, "creator_info", orig_ci)
+        self.addCleanup(setattr, tiktok, "_post", orig_post)
+
+        import builtins
+        builtins.open = lambda path, mode="r", *a, **kw: ShortReader() if str(path) == str(vid) and "rb" in mode else orig_open(path, mode, *a, **kw)
+        self.addCleanup(setattr, builtins, "open", orig_open)
+
+        opts = json.dumps({"tt_mode": "direct", "tt_privacy": "SELF_ONLY"})
+        with self.assertRaisesRegex(RuntimeError, "truncado"):
+            tiktok.upload(acc, post | {"video_path": str(vid), "options": opts, "duration": 10}, t, lambda _: None)
+
+    def test_round9_raise_for_rate_limit_regex_and_dead_setting_key(self):
+        from app import common
+
+        class Resp:
+            def __init__(self, status_code, text):
+                self.status_code = status_code
+                self.text = text
+
+        with self.assertRaises(PermanentError):
+            common.raise_for(Resp(400, "Unsupported video bitrate"), "upload")
+        for retry_msg in ("Rate limit exceeded", "rate_limit_exceeded", "rate-limit hit", "Too many requests"):
+            with self.assertRaises(RuntimeError) as ctx:
+                common.raise_for(Resp(400, retry_msg), "upload")
+            self.assertNotIsInstance(ctx.exception, PermanentError)
+
+        self.assertNotIn("keep_files", main._BOOL_SETTING_KEYS)
+
+    def test_round9_list_series_running_flag(self):
+        sid = db.x(
+            "INSERT INTO series(name, kind, enabled, country, language, timezone, publish_time, prepare_minutes, "
+            "weekdays, account_ids, options, content, status, created_at, updated_at) "
+            "VALUES('R9List', 'daily_series', 0, 'ES', 'es', 'Europe/Madrid', '09:00', 30, '0,1,2,3,4,5,6', "
+            "'[]', '{}', '{}', 'paused', ?, ?)",
+            (time.time(), time.time()),
+        )
+        st, raw = _asgi_request("GET", "/api/series")
+        self.assertEqual(st, 200)
+        row = next(r for r in json.loads(raw) if r["id"] == sid)
+        self.assertIn("running", row)
+        self.assertFalse(row["running"])
+
+        with series_scheduler._running_lock:
+            series_scheduler.RUNNING[sid] = True
+        try:
+            st_r, raw_r = _asgi_request("GET", "/api/series")
+            self.assertEqual(st_r, 200)
+            row_r = next(r for r in json.loads(raw_r) if r["id"] == sid)
+            self.assertTrue(row_r["running"])
+        finally:
+            with series_scheduler._running_lock:
+                series_scheduler.RUNNING.pop(sid, None)
+
+        db.update("series", sid, status="running")
+        st_s, raw_s = _asgi_request("GET", "/api/series")
+        self.assertEqual(st_s, 200)
+        row_s = next(r for r in json.loads(raw_s) if r["id"] == sid)
+        self.assertTrue(row_s["running"])
+
+    def test_round9_series_scheduler_rejects_zero_byte_mp4(self):
+        from datetime import timedelta
+        sid = db.x(
+            "INSERT INTO series(name, kind, enabled, country, language, timezone, publish_time, prepare_minutes, "
+            "weekdays, account_ids, options, content, status, created_at, updated_at) "
+            "VALUES('R9Zero', 'daily_series', 0, 'ES', 'es', 'Europe/Madrid', '09:00', 30, '0,1,2,3,4,5,6', "
+            "'[]', '{}', '{}', 'paused', ?, ?)",
+            (time.time(), time.time()),
+        )
+        series = series_scheduler.get(sid)
+        tz = ZoneInfo("Europe/Madrid")
+        day = date(2026, 12, 27)
+        pub_at = datetime.now(tz) + timedelta(hours=2)
+
+        tmp_src = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp_src, ignore_errors=True)
+        (tmp_src / f"{series_scheduler.VIDEO_PREFIX}-{day}.mp4").write_bytes(b"")
+        (tmp_src / f"{series_scheduler.VIDEO_PREFIX}-{day}-youtube.txt").write_text(
+            "TÍTULO\nTitle\nDESCRIPCIÓN\nDesc\n", encoding="utf-8"
+        )
+        with self.assertRaisesRegex(RuntimeError, "sin dejar el archivo MP4"):
+            series_scheduler._queue_video(day, pub_at, series, source_dir=tmp_src)
+
+        # Preview branch when today's video is already queued also rejects 0-byte preview MP4
+        orig_gen = series_scheduler._generate
+        orig_q = series_scheduler._queued_post_for_day
+
+        def fake_empty_gen(d, s, stop, pt, out_dir=None):
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / f"{series_scheduler.VIDEO_PREFIX}-{d}.mp4").write_bytes(b"")
+
+        series_scheduler._generate = fake_empty_gen
+        series_scheduler._queued_post_for_day = lambda s, d: {"id": 1}
+        self.addCleanup(setattr, series_scheduler, "_generate", orig_gen)
+        self.addCleanup(setattr, series_scheduler, "_queued_post_for_day", orig_q)
+        series_scheduler.run_series(sid, threading.Event(), day=day, publish_at=pub_at, queue=False, test=False)
+        after = series_scheduler.get(sid)
+        self.assertEqual(after["status"], "error")
+        self.assertIn("sin dejar el archivo MP4", after["message"])
+
+    def test_round10_redact_idempotent_on_quoted_and_json(self):
+        sample = '{"error": "access_token=abc", "next": "keep"}'
+        expected = '{"error": "access_token=[REDACTED]", "next": "keep"}'
+        out1 = app_secrets.redact(sample)
+        out2 = app_secrets.redact(out1)
+        out3 = app_secrets.redact(out2)
+        self.assertEqual(out1, expected)
+        self.assertEqual(out2, expected)
+        self.assertEqual(out3, expected)
+
+        escaped_kv = r'{\"access_token\": \"abc\", \"next\": \"keep\"}'
+        escaped_kv_expected = r'{\"access_token\": \"[REDACTED]\", \"next\": \"keep\"}'
+        ek1 = app_secrets.redact(escaped_kv)
+        self.assertEqual(ek1, escaped_kv_expected)
+        self.assertEqual(app_secrets.redact(ek1), escaped_kv_expected)
+
+        escaped_embedded = r'{"msg": "{\"error\": \"access_token=abc\", \"next\": \"keep\"}"}'
+        e1 = app_secrets.redact(escaped_embedded)
+        self.assertNotIn("abc", e1)
+        self.assertIn("[REDACTED]", e1)
+        self.assertIn("keep", e1)
+        self.assertEqual(app_secrets.redact(e1), e1)
+
+        self.assertEqual(app_secrets.redact('access_token=[REDACTED]"REAL"'), "access_token=[REDACTED]")
+        self.assertEqual(app_secrets.redact('Authorization: Bearer [REDACTED]"REAL"'), "Authorization: Bearer [REDACTED]")
+        self.assertEqual(app_secrets.redact('access_token=[REDACTED]"'), 'access_token=[REDACTED]"')
+        self.assertEqual(app_secrets.redact('access_token=[REDACTED]": "x"'), 'access_token=[REDACTED]": "x"')
+
+    def test_round10_tiktok_and_meta_retry_http_429(self):
+        class Resp:
+            def __init__(self, status_code, text="", json_data=None, json_err=False):
+                self.status_code = status_code
+                self.text = text
+                self._json_data = json_data
+                self._json_err = json_err
+
+            def json(self):
+                if self._json_err:
+                    raise ValueError("not json")
+                return self._json_data
+
+        for resp in (
+            Resp(429, json_data={"error": {"code": "custom_throttle", "message": "slow down"}}),
+            Resp(429, json_data=["unexpected"]),
+            Resp(429, text="Too Many Requests", json_err=True),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                tiktok._check(resp, "tiktok-test")
+            self.assertNotIsInstance(ctx.exception, (PermanentError, AuthError))
+
+        for resp in (
+            Resp(429, json_data={"error": {"code": 999, "message": "slow down"}}),
+            Resp(429, text="Too Many Requests", json_err=True),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                meta.check(resp, "meta-test")
+            self.assertNotIsInstance(ctx.exception, (PermanentError, AuthError))
+
+    def test_round10_create_and_patch_series_running_flag(self):
+        headers = {"x-autoshorts": "1", "content-type": "application/json"}
+        st, raw = _asgi_request(
+            "POST",
+            "/api/series",
+            headers=headers,
+            body=json.dumps({"name": "R10Series", "country": "ES", "language": "es"}).encode("utf-8"),
+        )
+        self.assertEqual(st, 200)
+        created = json.loads(raw)
+        self.assertIn("running", created)
+        self.assertFalse(created["running"])
+        sid = created["id"]
+
+        st_p, raw_p = _asgi_request(
+            "PATCH",
+            f"/api/series/{sid}",
+            headers=headers,
+            body=json.dumps({"name": "R10SeriesUpdated"}).encode("utf-8"),
+        )
+        self.assertEqual(st_p, 200)
+        patched = json.loads(raw_p)
+        self.assertIn("running", patched)
+        self.assertFalse(patched["running"])
+
+        with series_scheduler._running_lock:
+            series_scheduler.RUNNING[sid] = True
+        try:
+            st_r, raw_r = _asgi_request(
+                "PATCH",
+                f"/api/series/{sid}",
+                headers=headers,
+                body=json.dumps({"name": "R10SeriesRunning"}).encode("utf-8"),
+            )
+            self.assertEqual(st_r, 200)
+            self.assertTrue(json.loads(raw_r)["running"])
+        finally:
+            with series_scheduler._running_lock:
+                series_scheduler.RUNNING.pop(sid, None)
+
+        db.update("series", sid, status="running")
+        st_s, raw_s = _asgi_request(
+            "PATCH",
+            f"/api/series/{sid}",
+            headers=headers,
+            body=json.dumps({"name": "R10SeriesStatus"}).encode("utf-8"),
+        )
+        self.assertEqual(st_s, 200)
+        self.assertTrue(json.loads(raw_s)["running"])
+
+    def test_round10_rate_limit_regex_underscore_and_too_many_requests(self):
+        from app import common
+
+        class Resp:
+            def __init__(self, status_code, text):
+                self.status_code = status_code
+                self.text = text
+
+        for msg in ("api_rate_limit_exceeded", "too_many_requests", "too-many-requests", "TOO_MANY_REQUESTS"):
+            with self.assertRaises(RuntimeError) as ctx:
+                common.raise_for(Resp(400, msg), "upload")
+            self.assertNotIsInstance(ctx.exception, PermanentError)
+
+        with self.assertRaises(PermanentError):
+            common.raise_for(Resp(400, "invalid_video_codec"), "upload")
+
+    def test_round10_standard_preview_rejects_missing_or_zero_byte_mp4(self):
+        from datetime import timedelta
+        sid = db.x(
+            "INSERT INTO series(name, kind, enabled, country, language, timezone, publish_time, prepare_minutes, "
+            "weekdays, account_ids, options, content, status, created_at, updated_at) "
+            "VALUES('R10Preview', 'daily_series', 0, 'ES', 'es', 'Europe/Madrid', '09:00', 30, '0,1,2,3,4,5,6', "
+            "'[]', '{}', '{}', 'paused', ?, ?)",
+            (time.time(), time.time()),
+        )
+        series = series_scheduler.get(sid)
+        tz = ZoneInfo("Europe/Madrid")
+        day = date(2026, 12, 27)
+        pub_at = datetime.now(tz) + timedelta(hours=2)
+        out = series_scheduler.output_dir(series)
+        mp4 = out / f"{series_scheduler.VIDEO_PREFIX}-{day}.mp4"
+
+        orig_gen = series_scheduler._generate
+        orig_q = series_scheduler._queued_post_for_day
+        series_scheduler._queued_post_for_day = lambda s, d: None
+        self.addCleanup(setattr, series_scheduler, "_generate", orig_gen)
+        self.addCleanup(setattr, series_scheduler, "_queued_post_for_day", orig_q)
+
+        # Missing MP4
+        series_scheduler._generate = lambda d, s, stop, pt, out_dir=None: None
+        series_scheduler.run_series(sid, threading.Event(), day=day, publish_at=pub_at, queue=False, test=False)
+        after_missing = series_scheduler.get(sid)
+        self.assertEqual(after_missing["status"], "error")
+        self.assertIn("sin dejar el archivo MP4", after_missing["message"])
+
+        # 0-byte MP4
+        def fake_zero(d, s, stop, pt, out_dir=None):
+            out.mkdir(parents=True, exist_ok=True)
+            mp4.write_bytes(b"")
+
+        series_scheduler._generate = fake_zero
+        series_scheduler.run_series(sid, threading.Event(), day=day, publish_at=pub_at, queue=False, test=False)
+        after_zero = series_scheduler.get(sid)
+        self.assertEqual(after_zero["status"], "error")
+        self.assertIn("sin dejar el archivo MP4", after_zero["message"])
+
+        # Non-empty MP4 succeeds
+        def fake_ok(d, s, stop, pt, out_dir=None):
+            out.mkdir(parents=True, exist_ok=True)
+            mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+        series_scheduler._generate = fake_ok
+        series_scheduler.run_series(sid, threading.Event(), day=day, publish_at=pub_at, queue=False, test=False)
+        after_ok = series_scheduler.get(sid)
+        self.assertEqual(after_ok["status"], "preview")
 
 
 if __name__ == "__main__":

@@ -178,11 +178,11 @@ Verified locally on December 27, 2026:
   - `node --check app/static/app.js app/static/theme.js` — passed
 - **Python 3.12 clean virtualenv (`requirements.txt` including `cryptography==51.0.1`):**
   - `python -B -m compileall -q app tests` — passed
-  - `python -B -m unittest discover -v tests` — `Ran 92 tests in 2.644s`, `OK (skipped=1)` (`test_thumbnail_moments_and_frame` skipped because `ffmpeg` is not installed on the host)
+  - `python -B -m unittest discover -v tests` — `Ran 116 tests in 2.806s`, `OK (skipped=1)` (`test_thumbnail_moments_and_frame` skipped because `ffmpeg` is not installed on the host)
 - **Docker & Docker Compose (hardened runtime: `--security-opt no-new-privileges:true --cap-drop ALL`):**
   - `docker compose config -q` — passed
   - `docker build` — passed (`python:3.12-slim` with `ffmpeg` and `cryptography` wheel)
-  - Hardened container unit tests (`python -B -m unittest discover -v tests`) — `Ran 92 tests in 2.900s`, `OK (skipped=2)` (`test_round2_install_sh_env_file_order` and `test_round4_install_sh_env_precedence_and_quotes` skipped because `install.sh` is not copied into the container image; `ffmpeg` thumbnail extraction passed)
+  - Hardened container unit tests (`python -B -m unittest discover -v tests`) — `Ran 116 tests in 8.486s`, `OK (skipped=2)` (`test_round2_install_sh_env_file_order` and `test_round4_install_sh_env_precedence_and_quotes` skipped because `install.sh` is not copied into the container image; `ffmpeg` thumbnail extraction passed)
   - Live hardened container smoke test (named `/data` volume, passphrase `AUTOSHORTS_MASTER_KEY`): `GET /api/health` returned `200` (`ok: true`, `db_ok: true`, `worker_alive: true`, `ffmpeg_available: true`, `generator_configured: false`, `secrets_encrypted: true`, `secrets_key_source: "env"`), security headers & strict CSP verified, malformed IPv6 `Host: [invalid` returned `403`, valid `[::1]` returned `200`, `evil.example`, missing CSRF header, and `GET /api/backup` with `Sec-Fetch-Site: cross-site` returned `403`, `/` and `/static/app.js` returned `200`, secret stored as `enc:v2:` with zero plaintext in `autoshorts.db`/WAL, masked in `/api/state` and preserved on whitespace-padded masked submission, container permissions verified (`data=0700`, `videos=0700`, `backups=0700`, `db=0600`).
 - **Not verified here:** Live OAuth flows and real uploads against YouTube, TikTok, Instagram, or Facebook (no real credentials or accounts were used in testing).
 

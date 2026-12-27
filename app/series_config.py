@@ -137,7 +137,7 @@ def validate_series(body: dict, current: dict | None = None) -> dict:
     if not 5 <= prepare <= 360:
         raise ValueError("El tiempo de preparación debe estar entre 5 y 360 minutos.")
     raw_days = body.get("weekdays", cur.get("weekdays", "0,1,2,3,4,5,6"))
-    if raw_days is None or isinstance(raw_days, (bool, dict)):
+    if raw_days is None or isinstance(raw_days, (bool, int, float, dict)):
         raise ValueError("Elige al menos un día válido de la semana.")
     day_items = raw_days if isinstance(raw_days, list) else str(raw_days).split(",")
     days_set = set()
@@ -202,6 +202,11 @@ def validate_series(body: dict, current: dict | None = None) -> dict:
         raise ValueError("Elige una categoría de YouTube disponible.")
     if opts.get("tt_mode", "direct") not in {"direct", "inbox"}:
         raise ValueError("Modo de TikTok no válido.")
+    if "yt_tags" in opts:
+        if opts["yt_tags"] is None:
+            opts.pop("yt_tags", None)
+        elif not isinstance(opts["yt_tags"], str):
+            raise ValueError("options.yt_tags: se esperaba texto.")
     out["options"] = json.dumps(opts)
 
     raw_content = body.get("content", {})

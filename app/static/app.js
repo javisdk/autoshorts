@@ -305,6 +305,7 @@ function readyHtml() {
   return `<div class="msg info">${ic("info")}<div class="msg-body small">Puedes dejar configurada la serie ahora. Para ejecutarla automáticamente, define <code>AUTOSHORTS_GENERATOR_SCRIPT</code> en el entorno; mientras tanto, sube vídeos manualmente desde <b>Publicar</b>.</div></div>`;
 }
 function openNewSeries() {
+  if (!S || !CAT) return;
   const d = $("#new-dialog");
   fillCountrySelect($("#nf-country"), "ES");
   const upd = () => {
@@ -366,7 +367,7 @@ function sample(field) {
 }
 const fill = (tpl) => String(tpl || "").replace(/\{(\w+)\}/g, (_, k) => sample(k));
 async function openSeries(id) {
-  if (!CAT) return;
+  if (!CAT || !S) return;
   try { SE = await api(`/api/series/${id}`); } catch (e) { fail(e); location.hash = "#auto"; return; }
   if (!REFS) REFS = await api("/api/series/references").catch(() => ({ voices: [], default_voice: "", default_transcript: "" }));
   $("#se-title").textContent = SE.name;
@@ -404,14 +405,15 @@ async function openSeries(id) {
 }
 let sheet = {}, phMode = "script", phPreview = false;
 function setSeriesStatus() {
-  const st = SE.running || SE.status === "running" ? "running" : SE.enabled ? SE.status : "paused";
+  const isRunning = !!(SE.running || SE.status === "running");
+  const st = isRunning ? "running" : SE.enabled ? SE.status : "paused";
   $("#se-status").className = "badge " + esc(st); $("#se-status").textContent = SST[st] || st;
-  const show = SE.message && (SE.enabled || ["error", "preview", "running"].includes(SE.status));
-  const k = ["error", "late"].includes(SE.status) ? "err" : SE.status === "queued" ? "ok" : "info";
+  const show = SE.message && (SE.enabled || isRunning || ["error", "preview", "queued"].includes(SE.status));
+  const k = isRunning ? "info" : ["error", "late"].includes(SE.status) ? "err" : SE.status === "queued" ? "ok" : "info";
   $("#se-message").innerHTML = show ? `<div class="msg ${k}" style="margin-bottom:16px">${ic(k === "err" ? "alert" : "info")}<div class="msg-body small" style="white-space:pre-wrap">${esc(SE.message)}</div></div>` : "";
   const noGen = !S?.generator_configured;
-  $("#se-preview-btn").disabled = SE.status === "running" || noGen;
-  $("#se-test-btn").disabled = SE.status === "running" || noGen;
+  $("#se-preview-btn").disabled = isRunning || noGen;
+  $("#se-test-btn").disabled = isRunning || noGen;
   $("#se-preview-btn").title = noGen ? "Define AUTOSHORTS_GENERATOR_SCRIPT para habilitar la generación" : "";
   $("#se-test-btn").title = noGen ? "Define AUTOSHORTS_GENERATOR_SCRIPT para habilitar la generación" : "Genera un vídeo y lo sube a YouTube en privado";
 }
@@ -588,7 +590,7 @@ $("#se-preview-btn").onclick = async () => {
   try {
     if (seDirty) await saveSeries();
     await api(`/api/series/${SE.id}/run?queue=false`, { method: "POST" });
-    SE.status = "running"; SE.message = "Ejecutando generador para vista previa; no se publicará."; setSeriesStatus();
+    SE.running = true; SE.status = "running"; SE.message = "Ejecutando generador para vista previa; no se publicará."; setSeriesStatus();
     toast("Generando vista previa…"); waitPreview(SE.id);
   } catch (e) { fail(e); }
 };
@@ -597,22 +599,24 @@ $("#se-test-btn").onclick = async () => {
   try {
     if (seDirty) await saveSeries();
     await api(`/api/series/${SE.id}/run?test=true`, { method: "POST" });
-    SE.status = "running"; SE.message = "Ejecutando generador para prueba privada en YouTube."; setSeriesStatus();
-    toast("Generando prueba privada…"); waitPreview(SE.id);
+    SE.running = true; SE.status = "running"; SE.message = "Ejecutando generador para prueba privada en YouTube."; setSeriesStatus();
+    toast("Generando prueba privada…"); waitPreview(SE.id, 0, true);
   } catch (e) { fail(e); }
 };
-async function waitPreview(id, errs = 0) {
+async function waitPreview(id, errs = 0, isTest = false) {
   const s = await api(`/api/series/${id}`).catch(() => null);
   if (current()[0] !== "serie" || SE?.id !== id) return;
   if (!s) {
-    if (errs < 3) setTimeout(() => waitPreview(id, errs + 1), 5000);
+    if (errs < 3) setTimeout(() => waitPreview(id, errs + 1, isTest), 5000);
     return;
   }
-  if (s.status === "running") { setTimeout(() => waitPreview(id, 0), 5000); return; }
-  SE.status = s.status; SE.message = s.message; setSeriesStatus();
+  if (s.running || s.status === "running") { setTimeout(() => waitPreview(id, 0, isTest), 5000); return; }
+  SE.running = !!s.running; SE.status = s.status; SE.message = s.message; setSeriesStatus();
   sheet = await api(`/api/series/${id}/sheet`).catch(() => ({}));
   if (s.status === "preview") { phMode = "video"; phPreview = true; toast("Vista previa lista"); }
-  else { phPreview = false; }
+  else if (s.status === "queued") { phPreview = false; toast(isTest ? "Prueba privada en cola" : "Vídeo en cola", 4500); }
+  else if (s.status === "error") { phPreview = false; toast(s.message || "Error al generar el vídeo", 6000, true); }
+  else { phPreview = false; toast(s.message || "Proceso terminado"); }
   renderPhone();
 }
 window.addEventListener("beforeunload", (e) => { if (seDirty && current()[0] === "serie") e.preventDefault(); });
@@ -910,7 +914,20 @@ function openEdit(p) {
   for (const k of keys) f.elements[k].value = p[k] || "";
   f.elements.when.value = toLocalInput(p.scheduled_at);
   const dur = p.duration || 0, currentThumb = String(p.options?.thumb_at ?? "end");
-  const moments = p.video_exists ? [["start", "Inicio"], ...(dur > 0 ? [.2, .4, .6, .8].map((k) => [(dur * k).toFixed(2), `${Math.round(dur * k)} s`]) : []), ["end", "Final"]] : [];
+  const seenThumbs = new Set(["start", "end"]);
+  const seenLabels = new Set(["Inicio", "Final"]);
+  const midMoments = dur >= 0.05
+    ? [.2, .4, .6, .8].map((k) => {
+      const sec = dur * k;
+      return [sec.toFixed(2), `${Math.round(sec)} s`];
+    }).filter(([v, l]) => {
+      if (seenThumbs.has(v) || seenLabels.has(l)) return false;
+      seenThumbs.add(v);
+      seenLabels.add(l);
+      return true;
+    })
+    : [];
+  const moments = p.video_exists ? [["start", "Inicio"], ...midMoments, ["end", "Final"]] : [];
   let chosen = currentThumb;
   $("#thumb-strip").innerHTML = moments.length ? moments.map(([v, l]) => `<button type="button" data-thumb="${esc(v)}" class="${v === chosen ? "on" : ""}">
       <img src="/api/posts/${p.id}/frame?at=${encodeURIComponent(v)}&w=360" alt="Fotograma ${esc(l)}"><span>${esc(l)}</span></button>`).join("")
@@ -931,14 +948,23 @@ function openEdit(p) {
     if ($("#edit").returnValue !== "ok") return;
     const b = Object.fromEntries(keys.map((k) => [k, f.elements[k].value]));
     b.scheduled_at = new Date(f.elements.when.value).getTime() / 1000;
-    const textChanged = b.title !== (p.title || "") || b.description !== (p.description || "");
+    const textChanged = b.title !== (p.title || "") || b.description !== (p.description || "") || b.tags !== (p.tags || "");
     try {
       await api(`/api/posts/${p.id}`, { method: "PATCH", json: b });
       const live = textChanged ? p.targets.filter((t) => t.status === "done" && t.platform === "youtube" && t.remote_id) : [];
-      for (const t of live) await api(`/api/targets/${t.id}/remote`, { method: "POST", json: { sync_text: true } }).catch(fail);
-      const retry = p.targets.some((t) => (t.error || "").startsWith("Miniatura no aplicada"));
-      if (moments.length && (chosen !== currentThumb || retry)) await api(`/api/posts/${p.id}/thumbnail`, { method: "POST", json: { at: chosen } }).catch(fail);
-      toast(live.length ? "Guardado y actualizado en YouTube" : "Guardado"); refreshView();
+      let synced = 0;
+      let allRemoteOk = true;
+      for (const t of live) {
+        const ok = await api(`/api/targets/${t.id}/remote`, { method: "POST", json: { sync_text: true } }).then(() => true, (err) => { fail(err); return false; });
+        if (ok) synced++;
+        else allRemoteOk = false;
+      }
+      const retry = p.targets.some((t) => (t.error || "").includes("Miniatura no aplicada"));
+      if (moments.length && (chosen !== currentThumb || retry)) {
+        const thumbOk = await api(`/api/posts/${p.id}/thumbnail`, { method: "POST", json: { at: chosen } }).then(() => true, (err) => { fail(err); return false; });
+        if (!thumbOk) allRemoteOk = false;
+      }
+      toast(synced > 0 && allRemoteOk ? "Guardado y actualizado en YouTube" : "Guardado"); refreshView();
     } catch (e) { fail(e); }
   };
 }
@@ -1036,6 +1062,7 @@ $("#v-cuentas").addEventListener("click", async (e) => {
   } catch (err) { fail(err); }
 });
 function openConnect() {
+  if (!S) return;
   const st = S.settings;
   const opts = [
     ["youtube", ["youtube"], "YouTube", "Un canal por conexión; para varios, repite y elige otro canal de marca.", !!(st.youtube_client_id && st.youtube_client_secret)],
@@ -1072,7 +1099,7 @@ function playLink(platform, cc, medium = "short") {
   return `${base}${base.includes("?") ? "&" : "?"}referrer=${encodeURIComponent(`utm_source=${platform}&utm_medium=${medium}&utm_campaign=${camp}_${(cc || "global").toLowerCase()}`)}`;
 }
 function openKit(a) {
-  if (!a) return;
+  if (!S || !a) return;
   const series = S.series.find((s) => s.account_ids.includes(a.id));
   const when = series ? `cada día a las ${series.publish_time.replace(/^0/, "")}` : "cada semana";
   const link = playLink(a.platform, a.country || series?.country || "global", "profile");
@@ -1126,10 +1153,13 @@ function fillSettings() {
     $("#secrets-status .msg-body").innerHTML = `Cifrado de secretos activo (<b>Fernet</b> · clave desde ${esc(src)}).`;
   }
 }
-$$("[data-save-settings]").forEach((btn) => (btn.onclick = () => withBusy(btn, "Guardando…", async () => {
-  const b = Object.fromEntries($$("[data-s]").map((el) => [el.dataset.s, el.type === "checkbox" ? (el.checked ? "1" : "0") : el.value]));
-  try { await api("/api/settings", { method: "POST", json: b }); toast("Ajustes guardados"); await loadState(); fillSettings(); } catch (e) { fail(e); }
-})));
+$$("[data-save-settings]").forEach((btn) => (btn.onclick = () => {
+  if (!S) return toast("Espera a que carguen los ajustes antes de guardar.", 4000, true);
+  return withBusy(btn, "Guardando…", async () => {
+    const b = Object.fromEntries($$("[data-s]").map((el) => [el.dataset.s, el.type === "checkbox" ? (el.checked ? "1" : "0") : el.value]));
+    try { await api("/api/settings", { method: "POST", json: b }); toast("Ajustes guardados"); await loadState(); fillSettings(); } catch (e) { fail(e); }
+  });
+}));
 document.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-copy]"); if (!b) return;
   const text = $("#" + b.dataset.copy)?.textContent || "";
@@ -1190,5 +1220,5 @@ setInterval(async () => {
   if (playing || typing || document.querySelector("dialog[open]")) return;
   if (["panel", "programacion", "auto"].includes(v)) refreshView(v);
   else if (v === "cuentas") renderAccounts();
-  else if (v === "serie" && SE) { const s = S?.series.find((x) => x.id === SE.id); if (s && !seDirty) { SE.status = s.running ? "running" : s.status; SE.message = s.message; setSeriesStatus(); } }
+  else if (v === "serie" && SE) { const s = S?.series.find((x) => x.id === SE.id); if (s && !seDirty) { SE.running = !!s.running; SE.status = s.status; SE.message = s.message; setSeriesStatus(); } }
 }, 5000);

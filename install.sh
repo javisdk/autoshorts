@@ -102,10 +102,14 @@ if command -v curl >/dev/null 2>&1; then
       case "${line}" in
         AUTOSHORTS_PORT=*)
           ENV_PORT="$(_strip_env_val "${line#AUTOSHORTS_PORT=}")"
+          ENV_PORT="${ENV_PORT#"${ENV_PORT%%[![:space:]]*}"}"
+          ENV_PORT="${ENV_PORT%"${ENV_PORT##*[![:space:]]}"}"
           ENV_PORT_SET=1
           ;;
         AUTOSHORTS_HOST=*)
           ENV_HOST="$(_strip_env_val "${line#AUTOSHORTS_HOST=}")"
+          ENV_HOST="${ENV_HOST#"${ENV_HOST%%[![:space:]]*}"}"
+          ENV_HOST="${ENV_HOST%"${ENV_HOST##*[![:space:]]}"}"
           ;;
       esac
     done < "${DIR}/.env"

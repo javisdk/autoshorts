@@ -57,7 +57,7 @@ def check(resp, what):
     try:
         body = resp.json()
     except ValueError:
-        if resp.status_code >= 500:
+        if resp.status_code >= 500 or resp.status_code == 429:
             raise RuntimeError(f"{what}: HTTP {resp.status_code}")
         if resp.status_code >= 400:
             raise PermanentError(f"{what}: HTTP {resp.status_code} {app_secrets.redact(resp.text[:300])}")
@@ -65,12 +65,12 @@ def check(resp, what):
     err = body.get("error") if isinstance(body, dict) else None
     if not err and resp.status_code < 400:
         return body
-    err = err or {}
+    err = err if isinstance(err, dict) else ({"message": str(err)} if err else {})
     raw_msg = err.get("message") or resp.text[:300]
     code, msg = err.get("code"), f"{what}: {app_secrets.redact(raw_msg)} (código {err.get('code')})"
     if code in AUTH_CODES or resp.status_code == 401 or err.get("type") == "OAuthException" and code == 190:
         raise AuthError(msg)
-    if code in RETRY_CODES or resp.status_code >= 500 or err.get("is_transient"):
+    if code in RETRY_CODES or resp.status_code >= 500 or resp.status_code == 429 or err.get("is_transient"):
         raise RuntimeError(msg)
     raise PermanentError(msg)
 
@@ -107,6 +107,8 @@ def rupload(url, token, path, offset, progress, what):
     if not safe_path or not safe_path.is_file():
         raise PermanentError(f"{what}: archivo de vídeo no válido o inexistente")
     size = safe_path.stat().st_size
+    if size <= 0:
+        raise PermanentError(f"{what}: el archivo de vídeo está vacío")
 
     def body():
         with open(safe_path, "rb") as f:

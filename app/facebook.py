@@ -11,12 +11,18 @@ sync = meta.sync
 
 def upload(acc, post, target, progress):
     """Sube y publica el Reel. Devuelve el video_id; el estado final se consulta con status()."""
-    opts = db.loads(post["options"])
+    opts = db.loads_dict(post["options"])
     token, page = acc["access_token"], acc["external_id"]
     if post["duration"] and post["duration"] > 90:
         raise PermanentError("Facebook solo acepta Reels de hasta 90 s")
+    safe_path = db.safe_child_path(db.VIDEOS_DIR, post["video_path"])
+    if not safe_path or not safe_path.is_file():
+        raise PermanentError("subida Reel de Facebook: archivo de vídeo no válido o inexistente")
+    size = safe_path.stat().st_size
+    if size <= 0:
+        raise PermanentError("subida Reel de Facebook: el archivo de vídeo está vacío")
 
-    resume = db.loads(target["resume"])
+    resume = db.loads_dict(target["resume"])
     offset = 0
     if resume.get("video_id"):  # subida a medias antes de un corte: continuar donde se quedó
         try:
@@ -29,10 +35,7 @@ def upload(acc, post, target, progress):
         db.update("targets", target["id"], resume=json.dumps(resume))
         offset = 0
 
-    safe_path = db.safe_child_path(db.VIDEOS_DIR, post["video_path"])
-    if not safe_path or not safe_path.is_file():
-        raise PermanentError("subida Reel de Facebook: archivo de vídeo no válido o inexistente")
-    if offset < safe_path.stat().st_size:
+    if offset < size:
         meta.rupload(resume["upload_url"], token, post["video_path"], offset, progress, "subida Reel de Facebook")
     else:
         progress(1.0)

@@ -151,7 +151,7 @@ def parse_publish_at(opts: dict) -> float:
 
 def format_title_description(post, opts=None):
     """Format (title, description, tags) consistently for upload and remote sync."""
-    opts = db.loads(post.get("options")) if opts is None else opts
+    opts = db.loads_dict(post.get("options")) if opts is None else (opts if isinstance(opts, dict) else {})
     title = (post.get("title") or post.get("original_name") or "Short").strip()
     vertical = not (post.get("width") and post.get("height") and post["width"] > post["height"])
     if (db.setting("youtube_add_shorts_tag") == "1" and vertical and not opts.get("yt_no_shorts_tag")
@@ -160,19 +160,23 @@ def format_title_description(post, opts=None):
     tags = [t.strip().lstrip("#") for t in (post.get("tags") or "").replace(",", " ").split() if t.strip()]
     hashtags = " ".join("#" + t for t in tags)
     # Etiquetas de búsqueda (no se muestran): frases separadas por comas, sin añadirlas como hashtags.
-    tags += [t.strip() for t in (opts.get("yt_tags") or "").split(",") if t.strip()]
+    raw_yt_tags = opts.get("yt_tags")
+    if isinstance(raw_yt_tags, str):
+        tags += [t.strip() for t in raw_yt_tags.split(",") if t.strip()]
     description = "\n\n".join(p for p in [post.get("description") or "", hashtags] if p)
     return title, description, tags
 
 
 def upload(acc, post, target, progress):
     """Sube el vídeo. Devuelve (video_id, url)."""
-    opts = db.loads(post["options"])
+    opts = db.loads_dict(post["options"])
     token = access_token(acc)
     safe_path = db.safe_child_path(db.VIDEOS_DIR, post["video_path"])
     if not safe_path or not safe_path.is_file():
         raise PermanentError("El archivo de vídeo no existe o está fuera del directorio permitido")
     path, size = str(safe_path), safe_path.stat().st_size
+    if size <= 0:
+        raise PermanentError("El archivo de vídeo está vacío")
     s = session()
 
     title, description, tags = format_title_description(post, opts)
@@ -188,9 +192,10 @@ def upload(acc, post, target, progress):
         if isinstance(offset, str):  # ya se había completado antes del corte
             db.update("targets", target["id"], resume=None)
             return offset, video_url(offset, post)
-        if offset is None:
+        if offset is None or (size > 0 and offset >= size):
             db.update("targets", target["id"], resume=None)
             upload_url = None
+            offset = 0
     if not upload_url:
         meta = {
             "snippet": {"title": title[:100], "description": description[:5000], "tags": _fit_tags(tags),
@@ -224,17 +229,27 @@ def upload(acc, post, target, progress):
         db.update("targets", target["id"], resume=upload_url)
         offset = 0
 
+    stalled = 0
     with open(path, "rb") as f:
         while True:
             token = access_token(acc)
             f.seek(offset)
             chunk = f.read(CHUNK)
+            if not chunk and offset < size:
+                raise RuntimeError("subida YouTube: el archivo de vídeo está truncado")
             end = offset + len(chunk) - 1
             r = s.put(upload_url, data=chunk, timeout=TIMEOUT, allow_redirects=False,
                       headers={"Authorization": f"Bearer {token}", "Content-Range": f"bytes {offset}-{end}/{size}"})
             if r.status_code == 308:
-                offset = _parse_range_offset(r.headers.get("Range"))
-                progress(offset / size)
+                new_offset = _parse_range_offset(r.headers.get("Range"), size)
+                if new_offset <= offset or (size > 0 and new_offset >= size):
+                    stalled += 1
+                    if stalled >= 3:
+                        raise RuntimeError("subida YouTube: la subida no avanza tras varios intentos (HTTP 308)")
+                else:
+                    stalled = 0
+                    offset = new_offset
+                progress(offset / size if size > 0 else 0.0)
                 continue
             if r.status_code == 404:  # sesión de subida caducada: reintentar desde byte 0
                 db.update("targets", target["id"], resume=None)
@@ -265,11 +280,16 @@ def _fit_tags(tags):
     return out
 
 
-def _parse_range_offset(rng: str | None) -> int:
+def _parse_range_offset(rng: str | None, size: int | None = None) -> int:
     if not rng:
         return 0
-    m = re.search(r"bytes=\d+-(\d+)", rng)
-    return int(m.group(1)) + 1 if m else 0
+    m = re.match(r"^\s*bytes=0-(\d+)\s*$", rng)
+    if not m:
+        return 0
+    end = int(m.group(1))
+    if size is not None and end >= size:
+        return 0
+    return end + 1
 
 
 def _query_offset(s, url, token, size):
@@ -278,7 +298,10 @@ def _query_offset(s, url, token, size):
     r = s.put(url, headers={"Authorization": f"Bearer {token}", "Content-Range": f"bytes */{size}"},
               timeout=TIMEOUT, allow_redirects=False)
     if r.status_code == 308:
-        return _parse_range_offset(r.headers.get("Range"))
+        offset = _parse_range_offset(r.headers.get("Range"), size)
+        if size > 0 and offset >= size:
+            return None
+        return offset
     if 200 <= r.status_code < 300:
         try:
             body = r.json()

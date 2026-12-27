@@ -66,7 +66,7 @@ def _enabled_today(day, series) -> bool:
 def read_sheet(path: Path) -> dict:
     """Lee la ficha que deja el generador: secciones TÍTULO, DESCRIPCIÓN y (opcional) SOCIAL."""
     sections, current = {}, None
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in re.split(r"\r\n|\n|\r", path.read_text(encoding="utf-8-sig", errors="replace")):
         if line in ("TÍTULO", "DESCRIPCIÓN", "SOCIAL"):
             current = line
             sections[current] = []
@@ -104,7 +104,11 @@ def _queue_video(day, publish_at, series, test=False, source_dir: Path | None = 
     src_dir = source_dir or out
     title_path = db.safe_child_path(src_dir, src_dir / f"{VIDEO_PREFIX}-{day}-youtube.txt")
     video_path = db.safe_child_path(src_dir, src_dir / f"{VIDEO_PREFIX}-{day}.mp4")
-    if not video_path or not title_path or not video_path.is_file() or not title_path.is_file():
+    if (
+        not video_path or not title_path
+        or not video_path.is_file() or not title_path.is_file()
+        or video_path.stat().st_size <= 0
+    ):
         raise RuntimeError("La generación terminó sin dejar el archivo MP4 y la ficha de textos.")
     sheet = read_sheet(title_path)
     title, description, social = sheet.get("TÍTULO", ""), sheet.get("DESCRIPCIÓN", ""), sheet.get("SOCIAL", "")
@@ -276,7 +280,7 @@ def run_series(series_id, stop, day=None, publish_at=None, queue=True, test=Fals
                             return
                         gen_mp4 = db.safe_child_path(run_tmp, run_tmp / f"{VIDEO_PREFIX}-{day}.mp4")
                         preview_mp4 = db.safe_child_path(out, out / f"{VIDEO_PREFIX}-{day}-preview.mp4")
-                        if not gen_mp4 or not gen_mp4.is_file() or not preview_mp4:
+                        if not gen_mp4 or not gen_mp4.is_file() or gen_mp4.stat().st_size <= 0 or not preview_mp4:
                             raise RuntimeError("La generación de vista previa terminó sin dejar el archivo MP4.")
                         os.replace(gen_mp4, preview_mp4)
                         os.chmod(preview_mp4, 0o600)
@@ -290,6 +294,10 @@ def run_series(series_id, stop, day=None, publish_at=None, queue=True, test=Fals
                 if stop.is_set():
                     return
                 if not queue:
+                    out = output_dir(series)
+                    gen_mp4 = db.safe_child_path(out, out / f"{VIDEO_PREFIX}-{day}.mp4")
+                    if not gen_mp4 or not gen_mp4.is_file() or gen_mp4.stat().st_size <= 0:
+                        raise RuntimeError("La generación de vista previa terminó sin dejar el archivo MP4.")
                     _status(series_id, "preview", f"Vista previa del {day:%d/%m} lista; no se ha encolado.")
                     return
                 series = get(series_id)
@@ -304,14 +312,18 @@ def run_series(series_id, stop, day=None, publish_at=None, queue=True, test=Fals
             except Exception as exc:
                 safe_exc = app_secrets.redact(exc)
                 if any(e in safe_exc for e in NETWORK_ERRORS):
-                    # Sin internet o sin DNS: reintento en 3 min en vez de 15.
-                    db.update("series", series_id, last_attempt_at=time.time() - 12 * 60)
-                    db.log("warn", f"{series['name']}: sin conexión al generar el vídeo del {day:%d/%m}; reintento en 3 min")
-                    _status(series_id, "waiting", f"Sin conexión a internet para generar el vídeo del {day:%d/%m}; "
-                            "se reintenta cada 3 minutos.")
+                    if queue and not test:
+                        # Sin internet o sin DNS: reintento en 3 min en vez de 15.
+                        db.update("series", series_id, last_attempt_at=time.time() - 12 * 60)
+                        db.log("warn", f"{series['name']}: sin conexión al generar el vídeo del {day:%d/%m}; reintento en 3 min")
+                        _status(series_id, "waiting", f"Sin conexión a internet para generar el vídeo del {day:%d/%m}; "
+                                "se reintenta cada 3 minutos.")
+                    else:
+                        db.log("error", f"Falló la automatización {series['name']}: {safe_exc}")
+                        _status(series_id, "error", safe_exc, None)
                     return
                 db.log("error", f"Falló la automatización {series['name']}: {safe_exc}")
-                _status(series_id, "error", safe_exc, today)
+                _status(series_id, "error", safe_exc, today if (queue and not test) else None)
     finally:
         with _running_lock:
             RUNNING.pop(series_id, None)

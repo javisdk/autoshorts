@@ -12,10 +12,16 @@ sync = meta.sync
 
 def upload(acc, post, target, progress):
     """Crea el contenedor y sube el archivo. Devuelve el id del contenedor; status() lo publica al estar listo."""
-    opts = db.loads(post["options"])
+    opts = db.loads_dict(post["options"])
     token, ig = acc["access_token"], acc["external_id"]
+    safe_path = db.safe_child_path(db.VIDEOS_DIR, post["video_path"])
+    if not safe_path or not safe_path.is_file():
+        raise PermanentError("subida Reel de Instagram: archivo de vídeo no válido o inexistente")
+    size = safe_path.stat().st_size
+    if size <= 0:
+        raise PermanentError("subida Reel de Instagram: el archivo de vídeo está vacío")
 
-    resume = db.loads(target["resume"])
+    resume = db.loads_dict(target["resume"])
     offset = 0
     if resume.get("id"):
         try:
@@ -30,10 +36,7 @@ def upload(acc, post, target, progress):
         db.update("targets", target["id"], resume=json.dumps(resume))
         offset = 0
     uri = resume.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{meta.version()}/{resume['id']}"
-    safe_path = db.safe_child_path(db.VIDEOS_DIR, post["video_path"])
-    if not safe_path or not safe_path.is_file():
-        raise PermanentError("subida Reel de Instagram: archivo de vídeo no válido o inexistente")
-    if offset < safe_path.stat().st_size:
+    if offset < size:
         meta.rupload(uri, token, post["video_path"], offset, progress, "subida Reel de Instagram")
     else:
         progress(1.0)

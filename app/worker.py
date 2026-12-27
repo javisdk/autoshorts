@@ -251,13 +251,16 @@ def maintenance():
     db.x("DELETE FROM logs WHERE ts < ?", (now - 60 * 86400,))
 
     try:
-        days = int(db.setting("delete_after_days") or 0)
-    except ValueError:
+        raw_days = str(db.setting("delete_after_days") or 0).strip()
+        days = int(raw_days) if len(raw_days) <= 6 else 0
+    except (TypeError, ValueError, OverflowError):
         days = 0
+    days = min(days, 36500) if days > 0 else 0
     if days > 0:
+        cutoff = now - days * 86400
         for p in db.q("""SELECT p.id, p.video_path FROM posts p WHERE p.scheduled_at < ?
                          AND NOT EXISTS (SELECT 1 FROM targets t WHERE t.post_id=p.id
-                                         AND t.status NOT IN ('done','cancelled'))""", (now - days * 86400,)):
+                                         AND t.status NOT IN ('done','cancelled'))""", (cutoff,)):
             safe_path = db.safe_child_path(db.VIDEOS_DIR, p["video_path"])
             if safe_path and safe_path.is_file():
                 try:

@@ -426,7 +426,7 @@
       <div class="pane" data-set="sistema">
         <div class="card stack">
           <div class="msg ok small" id="secrets-status"><svg class="i"><use href="#i-check"/></svg><div class="msg-body">Comprobando cifrado de secretos…</div></div>
-          <label>Borrar el vídeo local X días después de publicarse <span class="hint">0 = nunca</span><input data-s="delete_after_days" type="number" min="0" style="max-width:140px"></label>
+          <label>Borrar el vídeo local X días después de publicarse <span class="hint">0 = nunca</span><input data-s="delete_after_days" type="number" min="0" max="36500" style="max-width:140px"></label>
           <label>URL local <span class="hint">no cambiar salvo que cambies el puerto</span><input data-s="public_url"></label>
           <p class="muted small" id="disk"></p>
           <div class="row"><button class="primary" data-save-settings><svg class="i"><use href="#i-check"/></svg>Guardar</button><a class="btn" href="/api/backup">Descargar copia de seguridad</a></div>
@@ -485,6 +485,6 @@
 </dialog>
 
 <div id="toast" role="status" aria-live="polite"></div>
-<script src="/static/app.js?v=14"></script>
+<script src="/static/app.js?v=15"></script>
 </body>
 </html>

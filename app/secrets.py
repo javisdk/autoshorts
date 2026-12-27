@@ -41,11 +41,13 @@ _REDACT_TOKEN_RE = re.compile(
 )
 _AUTH_SCHEME_RE = re.compile(r"([A-Za-z][A-Za-z0-9._-]*)[ \t]+")
 _RAW_VALUE_RE = re.compile(r"[^\"'&\s,}\]]+")
+_KV_PARAM_RAW_VALUE_RE = re.compile(r"[^\"\s,}\]]+")
 _BEARER_VALUE_RE = re.compile(r"[^\s\"'&,}\]]+")
 _KV_PARAM_KEY_RE = re.compile(r"[A-Za-z0-9_.-]+[ \t]*=[ \t]*")
 _COMMA_SEP_RE = re.compile(r"[ \t]*,[ \t]*")
+_SPACE_SEP_RE = re.compile(r"[ \t]+")
 _REDACTED_TOKEN = "[REDACTED]"
-_REDACTED_DELIMS = frozenset(",&;}]\"')\\")
+_REDACTED_DELIMS = frozenset(",&;}]")
 
 
 def _is_redacted_at(text: str, pos: int) -> bool:
@@ -58,6 +60,12 @@ def _is_redacted_at(text: str, pos: int) -> bool:
 def _match_value_end(text: str, pos: int, regex: re.Pattern[str]) -> int:
     if text.startswith(_REDACTED_TOKEN, pos):
         cur = pos + len(_REDACTED_TOKEN)
+        q = _opening_quote(text, cur)
+        if q is not None:
+            after_q = cur + len(q)
+            if after_q == len(text) or text[after_q].isspace() or text[after_q] in _REDACTED_DELIMS or text[after_q] == ":":
+                return cur
+            return _scan_quoted(text, cur, q)
         m = regex.match(text, cur)
         return m.end() if m else cur
     m = regex.match(text, pos)
@@ -109,25 +117,49 @@ def _scan_quoted(text: str, pos: int, quote: str) -> int:
 
 
 def _consume_kv_params(text: str, pos: int) -> int:
-    """Consume comma-separated key=value auth parameters (e.g. Digest, AWS4-HMAC-SHA256) in O(n)."""
+    """Consume comma- or space-separated key=value auth parameters (e.g. Digest, AWS4-HMAC-SHA256) in O(n)."""
     n = len(text)
     end = pos
     while pos < n:
-        km = _KV_PARAM_KEY_RE.match(text, pos)
-        if not km:
-            break
-        vpos = km.end()
-        q = _opening_quote(text, vpos)
-        if q is not None:
-            vpos = _scan_quoted(text, vpos, q)
+        if _is_redacted_at(text, pos):
+            vpos = pos + len(_REDACTED_TOKEN)
         else:
-            vm = _RAW_VALUE_RE.match(text, vpos)
-            vpos = vm.end() if vm else vpos
+            km = _KV_PARAM_KEY_RE.match(text, pos)
+            if not km:
+                break
+            vpos = km.end()
+            q = _opening_quote(text, vpos)
+            if q is not None:
+                vpos = _scan_quoted(text, vpos, q)
+            elif _is_redacted_at(text, vpos):
+                vpos += len(_REDACTED_TOKEN)
+            else:
+                vpos = _match_value_end(text, vpos, _KV_PARAM_RAW_VALUE_RE)
         end = vpos
-        sm = _COMMA_SEP_RE.match(text, vpos)
-        if not sm:
-            break
-        pos = sm.end()
+        cm = _COMMA_SEP_RE.match(text, vpos)
+        if cm:
+            pos = cm.end()
+            continue
+        sm = _SPACE_SEP_RE.match(text, vpos)
+        if sm and _KV_PARAM_KEY_RE.match(text, sm.end()):
+            pos = sm.end()
+            continue
+        break
+    return end
+
+
+def _extend_kv_params(text: str, end: int) -> int:
+    """Extend a consumed auth value through any trailing comma- or space-separated key=value params."""
+    cm = _COMMA_SEP_RE.match(text, end)
+    if cm and (_KV_PARAM_KEY_RE.match(text, cm.end()) or _is_redacted_at(text, cm.end())):
+        kv_end = _consume_kv_params(text, cm.end())
+        if kv_end > cm.end():
+            return kv_end
+    sm = _SPACE_SEP_RE.match(text, end)
+    if sm and _KV_PARAM_KEY_RE.match(text, sm.end()):
+        kv_end = _consume_kv_params(text, sm.end())
+        if kv_end > sm.end():
+            return kv_end
     return end
 
 
@@ -138,9 +170,9 @@ def _consume_auth_value(text: str, pos: int) -> tuple[str, int]:
         return "", pos
     q = _opening_quote(text, pos)
     if q is not None:
-        return f"{q}[REDACTED]{q}", _scan_quoted(text, pos, q)
+        return f"{q}[REDACTED]{q}", _extend_kv_params(text, _scan_quoted(text, pos, q))
     if _is_redacted_at(text, pos):
-        return _REDACTED_TOKEN, pos + len(_REDACTED_TOKEN)
+        return _REDACTED_TOKEN, _extend_kv_params(text, pos + len(_REDACTED_TOKEN))
     if _KV_PARAM_KEY_RE.match(text, pos):
         end = _consume_kv_params(text, pos)
         if end > pos:
@@ -153,20 +185,20 @@ def _consume_auth_value(text: str, pos: int) -> tuple[str, int]:
             return text[pos:after], after
         q2 = _opening_quote(text, after)
         if q2 is not None:
-            return f"{scheme} {q2}[REDACTED]{q2}", _scan_quoted(text, after, q2)
+            return f"{scheme} {q2}[REDACTED]{q2}", _extend_kv_params(text, _scan_quoted(text, after, q2))
         if _is_redacted_at(text, after):
-            return f"{scheme} {_REDACTED_TOKEN}", after + len(_REDACTED_TOKEN)
+            return f"{scheme} {_REDACTED_TOKEN}", _extend_kv_params(text, after + len(_REDACTED_TOKEN))
         if scheme.lower() in ("digest", "aws4-hmac-sha256") or _KV_PARAM_KEY_RE.match(text, after):
             end = _consume_kv_params(text, after)
             if end > after:
                 return f"{scheme} [REDACTED]", end
         vend = _match_value_end(text, after, _RAW_VALUE_RE)
         if vend > after:
-            return f"{scheme} [REDACTED]", vend
+            return f"{scheme} [REDACTED]", _extend_kv_params(text, vend)
         return text[pos:after], after
     vend = _match_value_end(text, pos, _RAW_VALUE_RE)
     if vend > pos:
-        return "[REDACTED]", vend
+        return "[REDACTED]", _extend_kv_params(text, vend)
     return "", pos
 
 
@@ -243,12 +275,8 @@ def redact(text: str) -> str:
                     pos = vpos
         else:  # code= / code%3D
             parts.append(match.group("code"))
-            rm = _RAW_VALUE_RE.match(src, match.end())
-            if rm:
-                parts.append("[REDACTED]")
-                pos = rm.end()
-            else:
-                pos = match.end()
+            repl, pos = _consume_kv_value(src, match.end())
+            parts.append(repl)
     return "".join(parts)
 
 

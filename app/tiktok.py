@@ -51,7 +51,7 @@ def _check(resp, what):
         raise_for(resp, what)
         raise RuntimeError(f"{what}: respuesta no JSON")
     if not isinstance(body, dict):
-        if resp.status_code >= 500:
+        if resp.status_code >= 500 or resp.status_code == 429:
             raise RuntimeError(f"{what}: HTTP {resp.status_code}")
         if resp.status_code >= 400:
             raise PermanentError(f"{what}: HTTP {resp.status_code} {app_secrets.redact(resp.text[:300])}")
@@ -64,7 +64,7 @@ def _check(resp, what):
     msg = f"{what}: {code} {app_secrets.redact(raw_msg)}"
     if code in AUTH_CODES or resp.status_code == 401 or code == "invalid_grant":
         raise AuthError(msg)
-    if code in RETRY_CODES or resp.status_code >= 500:
+    if code in RETRY_CODES or resp.status_code >= 500 or resp.status_code == 429:
         raise RuntimeError(msg)
     raise PermanentError(msg)
 
@@ -175,12 +175,14 @@ def chunk_plan(size):
 
 def upload(acc, post, target, progress):
     """Inicia la publicación y sube el archivo. Devuelve publish_id; el estado final se consulta con status()."""
-    opts = db.loads(post["options"])
+    opts = db.loads_dict(post["options"])
     token = access_token(acc)
     safe_path = db.safe_child_path(db.VIDEOS_DIR, post["video_path"])
     if not safe_path or not safe_path.is_file():
         raise PermanentError("El archivo de vídeo no existe o está fuera del directorio permitido")
     path, size = str(safe_path), safe_path.stat().st_size
+    if size <= 0:
+        raise PermanentError("El archivo de vídeo está vacío")
     chunk, count = chunk_plan(size)
     source = {"source": "FILE_UPLOAD", "video_size": size, "chunk_size": chunk, "total_chunk_count": count}
 
@@ -252,6 +254,8 @@ def upload(acc, post, target, progress):
             end = size - 1 if i == count - 1 else start + chunk - 1
             f.seek(start)
             body = f.read(end - start + 1)
+            if len(body) != (end - start + 1):
+                raise RuntimeError("subida TikTok: el archivo de vídeo está truncado")
             r = s.put(upload_url, data=body, timeout=TIMEOUT, allow_redirects=False, headers={
                 "Content-Type": _mime(path), "Content-Length": str(len(body)),
                 "Content-Range": f"bytes {start}-{end}/{size}"})
