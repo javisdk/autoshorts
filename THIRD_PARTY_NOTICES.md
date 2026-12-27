@@ -9,6 +9,12 @@ This repository redistributes the following third-party asset:
 - **Authors:** Basement.studio, Vercel, Andrés Briganti, Guido Ferreyra, Mateo Zaragoza
 - **License:** SIL Open Font License, Version 1.1 ([`app/static/OFL.txt`](app/static/OFL.txt), https://openfontlicense.org)
 
+## Platform Brand Icons (`app/static/index.html`)
+
+- **Geometry source:** Simple Icons (https://github.com/simple-icons/simple-icons), CC0-1.0
+- **Included marks:** YouTube, TikTok, Instagram, and Facebook
+- **Trademarks:** All product names, logos, and brands are property of their respective owners and are used solely to identify the supported platform integrations.
+
 Runtime Python packages listed in `requirements.txt` (including FastAPI, Starlette, Pydantic,
 Uvicorn, and Requests) are installed from PyPI under their respective open-source licenses and
 are not vendored in this repository.
