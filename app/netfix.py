@@ -26,6 +26,7 @@ def _doh(host):
                 # Llamada por IP: no pasa por getaddrinfo con nombre, así que no hay recursión.
                 with urllib.request.urlopen(req, timeout=8, context=ssl.create_default_context()) as r:
                     data = json.load(r)
+                got_any = False
                 for ans in data.get("Answer", []):
                     if ans.get("type") in (1, 28):
                         raw_ip = str(ans.get("data", "")).strip()
@@ -34,7 +35,9 @@ def _doh(host):
                         except ValueError:
                             continue
                         ips.append(raw_ip)
-                break
+                        got_any = True
+                if got_any:
+                    break
             except Exception:
                 continue
     return ips
@@ -55,6 +58,9 @@ def _getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
                 raise
             hit = (time.time() + 300, ips)
             with _lock:
+                if len(_cache) >= 512:
+                    oldest_key = min(_cache, key=lambda k: _cache[k][0])
+                    _cache.pop(oldest_key, None)
                 _cache[host] = hit
         out = []
         for ip in hit[1]:

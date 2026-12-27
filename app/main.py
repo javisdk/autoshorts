@@ -1,6 +1,7 @@
 """API + interfaz web. Arranque: python -m app  (escucha solo en 127.0.0.1)."""
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -21,7 +22,22 @@ from . import db, meta, secrets as app_secrets, series_config, series_scheduler,
 from .common import AuthError, PermanentError
 
 STATIC = Path(__file__).parent / "static"
-PORT = int(os.environ.get("AUTOSHORTS_PORT", 8790))
+_MAX_SQLITE_INT = (1 << 63) - 1
+
+
+def _parse_port(raw: str | None) -> int:
+    text = (raw or "").strip()
+    if not text:
+        return 8790
+    if not re.fullmatch(r"[0-9]{1,5}", text):
+        raise ValueError(f"AUTOSHORTS_PORT no válido: {text!r}")
+    port = int(text)
+    if not (1 <= port <= 65535):
+        raise ValueError(f"AUTOSHORTS_PORT fuera de rango (1-65535): {port}")
+    return port
+
+
+PORT = _parse_port(os.environ.get("AUTOSHORTS_PORT"))
 MAX_UPLOAD_BYTES = max(1, int(os.environ.get("AUTOSHORTS_MAX_UPLOAD_MB", "1024"))) * 1024 * 1024
 OAUTH_STATE_TTL = 1800
 OAUTH_MAX_STATES = 128
@@ -63,8 +79,21 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 def _allowed_hosts():
     extra = {h.strip().lower() for h in os.environ.get("AUTOSHORTS_ALLOWED_HOSTS", "").split(",") if h.strip()}
-    pub = urlparse(db.setting("public_url")).hostname
-    return {"localhost", "127.0.0.1", *extra, *({pub.lower()} if pub else set())}
+    try:
+        pub = urlparse(db.setting("public_url")).hostname
+    except Exception:
+        pub = None
+    return {"localhost", "127.0.0.1", "::1", *extra, *({pub.lower()} if pub else set())}
+
+
+async def _json_dict(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except ValueError as exc:
+        raise HTTPException(400, "JSON no válido") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Se esperaba un objeto JSON")
+    return body
 
 
 def _apply_security_headers(response):
@@ -79,7 +108,12 @@ async def local_only(request: Request, call_next):
     raw_host = (request.headers.get("host") or "").strip()
     if not raw_host or any(ch in _BAD_HOST_CHARS or ord(ch) < 32 for ch in raw_host):
         return _apply_security_headers(JSONResponse({"detail": "host no permitido"}, 403))
-    host = (urlparse(f"//{raw_host}").hostname or "").lower()
+    try:
+        parsed_host = urlparse(f"//{raw_host}")
+        _ = parsed_host.port
+        host = (parsed_host.hostname or "").lower()
+    except ValueError:
+        return _apply_security_headers(JSONResponse({"detail": "host no permitido"}, 403))
     if host not in _allowed_hosts():
         return _apply_security_headers(JSONResponse({"detail": "host no permitido"}, 403))
     if request.method not in ("GET", "HEAD") and request.headers.get("x-autoshorts") != "1":
@@ -109,7 +143,7 @@ def state():
         "settings": s,
         "accounts": accounts(),
         "worker": {"alive": now - worker.STATE["heartbeat"] < 60, "current": worker.STATE["current"],
-                   "progress": worker.PROGRESS},
+                   "progress": worker.snapshot_progress()},
         "counts": {k: v or 0 for k, v in counts.items()},
         "redirects": {"youtube": youtube.redirect_uri(), "tiktok": tiktok.redirect_uri(), "meta": meta.redirect_uri()},
         "series": [_series_summary(r) for r in db.q("SELECT * FROM series ORDER BY id")],
@@ -127,7 +161,7 @@ def health():
         db_ok = True
     except Exception:
         db_ok = False
-    return {
+    payload = {
         "ok": db_ok,
         "db_ok": db_ok,
         "worker_alive": time.time() - worker.STATE["heartbeat"] < 60,
@@ -136,6 +170,7 @@ def health():
         "secrets_encrypted": True,
         "secrets_key_source": app_secrets.key_source(),
     }
+    return JSONResponse(payload, status_code=200 if db_ok else 503)
 
 
 # ---------- cuentas ----------
@@ -145,8 +180,8 @@ def accounts():
                    synced_at, token_expires_at, refresh_expires_at, scopes, created_at, country, language, extra
                    FROM accounts ORDER BY country, platform, created_at""")
     for r in rows:
-        r["stats"] = db.loads(r["stats"])
-        r["extra"] = db.loads(r["extra"])
+        r["stats"] = db.loads_dict(r["stats"])
+        r["extra"] = db.loads_dict(r["extra"])
     return rows
 
 
@@ -167,11 +202,12 @@ def _issue_oauth_state(platform: str) -> str:
 def _consume_oauth_state(platform: str, state: str) -> bool:
     if not state:
         return False
+    state_bytes = state.encode("utf-8")
     now = time.time()
     with _oauth_lock:
         matched_key = None
         for key in list(_oauth_states):
-            if hmac.compare_digest(key, state):
+            if hmac.compare_digest(key.encode("utf-8"), state_bytes):
                 matched_key = key
         if matched_key is None:
             return False
@@ -180,7 +216,9 @@ def _consume_oauth_state(platform: str, state: str) -> bool:
 
 
 @app.get("/connect/{platform}")
-def connect(platform: str):
+def connect(platform: str, request: Request):
+    if (request.headers.get("sec-fetch-site") or "").lower() == "cross-site":
+        raise HTTPException(403, "Solicitud cross-site no permitida")
     if platform in ("instagram", "facebook"):
         platform = "meta"  # un único inicio de sesión de Meta trae ambas
     mod, key = OAUTH.get(platform, (None, None))
@@ -195,7 +233,7 @@ def _finish_oauth(platform, code, state, error=None):
     if not _consume_oauth_state(platform, state or ""):
         return "Enlace de autorización caducado o no válido; vuelve a pulsar Conectar"
     if error:
-        return f"{platform} canceló o denegó el permiso: {error}"
+        return app_secrets.redact(f"{platform} canceló o denegó el permiso: {error}")
     try:
         ids = OAUTH[platform][0].connect(code)
         for acc_id in ids if isinstance(ids, list) else [ids]:
@@ -204,12 +242,14 @@ def _finish_oauth(platform, code, state, error=None):
         worker.WAKE.set()  # por si había envíos esperando reconexión
         return None
     except Exception as e:
-        db.log("error", f"Error conectando {platform}: {e}")
-        return str(e)
+        safe_err = app_secrets.redact(e)
+        db.log("error", f"Error conectando {platform}: {safe_err}")
+        return safe_err
 
 
 def _oauth_redirect(err):
-    return RedirectResponse("/#cuentas" + (f"?error={quote(str(err)[:300], safe='')}" if err else "?ok=1"))
+    safe_err = app_secrets.redact(err)[:300] if err else ""
+    return RedirectResponse("/#cuentas" + (f"?error={quote(safe_err, safe='')}" if safe_err else "?ok=1"))
 
 
 @app.get("/oauth/youtube/callback")
@@ -232,7 +272,8 @@ async def oauth_paste(platform: str, request: Request):
     """Para cuando el redirect URI no es este localhost: el usuario pega la URL a la que llegó."""
     if platform not in ("tiktok", "meta"):
         raise HTTPException(404)
-    code, state = tiktok.parse_pasted_url((await request.json()).get("url", ""))
+    body = await _json_dict(request)
+    code, state = tiktok.parse_pasted_url(str(body.get("url") or ""))
     if not code:
         raise HTTPException(400, "La URL no contiene ?code=")
     err = _finish_oauth(platform, code, state)
@@ -243,12 +284,33 @@ async def oauth_paste(platform: str, request: Request):
 
 @app.patch("/api/accounts/{acc_id}")
 async def patch_account(acc_id: int, request: Request):
-    body = await request.json()
+    if not db.one("SELECT id FROM accounts WHERE id=?", (acc_id,)):
+        raise HTTPException(404, "Cuenta no encontrada")
+    body = await _json_dict(request)
     fields = {k: body[k] for k in ("enabled", "name", "country", "language") if k in body}
-    if fields.get("country") and fields["country"].upper() not in series_config.COUNTRIES:
-        raise HTTPException(400, "País no disponible")
+    for k, v in fields.items():
+        if isinstance(v, (dict, list)):
+            raise HTTPException(400, f"Valor no válido para {k}")
+    if "enabled" in fields:
+        ev = fields["enabled"]
+        if isinstance(ev, bool):
+            fields["enabled"] = int(ev)
+        elif type(ev) is int and ev in (0, 1):
+            fields["enabled"] = ev
+        else:
+            raise HTTPException(400, "Valor no válido para enabled")
     if "country" in fields:
+        if not isinstance(fields["country"], str):
+            raise HTTPException(400, "País no válido")
         fields["country"] = fields["country"].upper()
+        if fields["country"] and fields["country"] not in series_config.COUNTRIES:
+            raise HTTPException(400, "País no disponible")
+    if "language" in fields:
+        if not isinstance(fields["language"], str):
+            raise HTTPException(400, "Idioma no válido")
+        fields["language"] = fields["language"].lower()
+        if fields["language"] and fields["language"] not in series_config.LANGUAGES:
+            raise HTTPException(400, "Idioma no disponible")
     db.update("accounts", acc_id, **fields)
     worker.WAKE.set()
     return {"ok": True}
@@ -259,9 +321,6 @@ def sync_account(acc_id: int):
     acc = db.one("SELECT * FROM accounts WHERE id=?", (acc_id,))
     if not acc:
         raise HTTPException(404)
-    if acc["status"] == "reauth":
-        db.update("accounts", acc_id, status="ok")  # probar de nuevo; si falla vuelve a 'reauth'
-        acc["status"] = "ok"
     ok = worker.sync_account(acc)
     if ok:
         worker.WAKE.set()
@@ -316,15 +375,17 @@ def _posts(where, args, order):
     targets = db.q(f"""SELECT t.*, a.platform, a.name AS account_name, a.avatar, a.status AS account_status,
                        a.enabled AS account_enabled FROM targets t JOIN accounts a ON a.id=t.account_id
                        WHERE t.post_id IN ({','.join('?' * len(ids))}) ORDER BY a.platform""", ids)
+    progress_map = worker.snapshot_progress()
     by_post = {}
     for t in targets:
-        t["progress"] = worker.PROGRESS.get(t["id"])
+        t["progress"] = progress_map.get(t["id"])
         t.pop("resume", None)
         by_post.setdefault(t["post_id"], []).append(t)
     for p in posts:
-        p["options"] = db.loads(p["options"])
+        p["options"] = db.loads_dict(p["options"])
         p["targets"] = by_post.get(p["id"], [])
-        p["video_exists"] = os.path.exists(p["video_path"])
+        safe_v = db.safe_child_path(db.VIDEOS_DIR, p["video_path"])
+        p["video_exists"] = bool(safe_v and safe_v.is_file())
     return posts
 
 
@@ -347,6 +408,21 @@ def create_post(file: UploadFile = File(...), title: str = Form(""), description
                 tags: str = Form(""), tiktok_caption: str = Form(""), instagram_caption: str = Form(""),
                 facebook_caption: str = Form(""), account_ids: str = Form(...),
                 schedule_mode: str = Form("now"), scheduled_at: float = Form(0), options: str = Form("{}")):
+    try:
+        parsed_opts = json.loads(options) if options else {}
+    except ValueError as exc:
+        raise HTTPException(400, "Opciones JSON no válidas") from exc
+    if not isinstance(parsed_opts, dict):
+        raise HTTPException(400, "Las opciones deben ser un objeto JSON")
+    if schedule_mode not in ("now", "at", "slot"):
+        raise HTTPException(400, "Modo de programación no válido")
+    if schedule_mode == "at":
+        if not math.isfinite(scheduled_at) or scheduled_at <= 0:
+            raise HTTPException(400, "Fecha y hora programadas no válidas")
+        try:
+            datetime.fromtimestamp(scheduled_at)
+        except (OSError, OverflowError, ValueError) as exc:
+            raise HTTPException(400, "Fecha y hora programadas fuera de rango") from exc
     try:
         ids = sorted({int(i) for i in account_ids.split(",") if i.strip()})
     except ValueError as exc:
@@ -373,21 +449,29 @@ def create_post(file: UploadFile = File(...), title: str = Form(""), description
                 if size > MAX_UPLOAD_BYTES:
                     raise HTTPException(413, f"El vídeo supera el límite máximo ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB)")
                 out.write(chunk)
-        when = {"now": time.time(), "at": scheduled_at}.get(schedule_mode)
+        if size == 0:
+            raise HTTPException(400, "El archivo de vídeo está vacío")
+        now = time.time()
+        when = {"now": now, "at": scheduled_at}.get(schedule_mode)
         if schedule_mode == "slot":
             slots = next_slots(1)
-            when = slots[0] if slots else time.time()
+            when = slots[0] if slots else now
+        when_dt = datetime.fromtimestamp(when)
         duration, w, h = probe(dest)
-        now = time.time()
-        post_id = db.x("""INSERT INTO posts(video_path, original_name, size, duration, width, height, title, description,
-                          tags, tiktok_caption, instagram_caption, facebook_caption, options, scheduled_at, created_at)
-                          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                       (str(dest), safe_name, size, duration, w, h, title.strip(), description.strip(),
-                        tags.strip(), tiktok_caption.strip(), instagram_caption.strip(), facebook_caption.strip(),
-                        json.dumps(db.loads(options)), when or now, now))
-        for acc_id in ids:
-            db.x("INSERT INTO targets(post_id, account_id, status, updated_at) VALUES(?,?, 'pending', ?)",
-                 (post_id, acc_id, now))
+        with db.connect() as con:
+            post_id = con.execute(
+                """INSERT INTO posts(video_path, original_name, size, duration, width, height, title, description,
+                   tags, tiktok_caption, instagram_caption, facebook_caption, options, scheduled_at, created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (str(dest), safe_name, size, duration, w, h, title.strip(), description.strip(),
+                 tags.strip(), tiktok_caption.strip(), instagram_caption.strip(), facebook_caption.strip(),
+                 json.dumps(parsed_opts), when, now),
+            ).lastrowid
+            for acc_id in ids:
+                con.execute(
+                    "INSERT INTO targets(post_id, account_id, status, updated_at) VALUES(?,?, 'pending', ?)",
+                    (post_id, acc_id, now),
+                )
     except Exception:
         try:
             dest.unlink(missing_ok=True)
@@ -395,7 +479,7 @@ def create_post(file: UploadFile = File(...), title: str = Form(""), description
             pass
         raise
     db.log("info", f"Encolado «{title or safe_name}» para {len(ids)} cuenta(s) el "
-                   f"{datetime.fromtimestamp(when or now):%d/%m %H:%M}", post_id)
+                   f"{when_dt:%d/%m %H:%M}", post_id)
     worker.WAKE.set()
     warn = []
     if duration and duration > 180:
@@ -410,11 +494,40 @@ def create_post(file: UploadFile = File(...), title: str = Form(""), description
 
 @app.patch("/api/posts/{post_id}")
 async def patch_post(post_id: int, request: Request):
-    body = await request.json()
+    existing = db.one("SELECT id, options FROM posts WHERE id=?", (post_id,))
+    if not existing:
+        raise HTTPException(404, "Publicación no encontrada")
+    body = await _json_dict(request)
     fields = {k: body[k] for k in ("title", "description", "tags", "tiktok_caption", "instagram_caption",
                                    "facebook_caption", "scheduled_at") if k in body}
+    for k in ("title", "description", "tags", "tiktok_caption", "instagram_caption", "facebook_caption"):
+        if k in fields and isinstance(fields[k], (dict, list)):
+            raise HTTPException(400, f"Valor no válido para {k}")
+    if "scheduled_at" in fields:
+        raw_ts = fields["scheduled_at"]
+        if isinstance(raw_ts, bool) or raw_ts is None:
+            raise HTTPException(400, "Fecha programada no válida")
+        try:
+            ts = float(raw_ts)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "Fecha programada no válida") from exc
+        if not math.isfinite(ts) or ts <= 0:
+            raise HTTPException(400, "Fecha programada no válida")
+        try:
+            datetime.fromtimestamp(ts)
+        except (OSError, OverflowError, ValueError) as exc:
+            raise HTTPException(400, "Fecha programada fuera de rango") from exc
+        fields["scheduled_at"] = ts
     if "options" in body:
-        fields["options"] = json.dumps(body["options"])
+        if not isinstance(body["options"], dict):
+            raise HTTPException(400, "Las opciones deben ser un objeto JSON")
+        merged = db.loads_dict(existing["options"])
+        for k, v in body["options"].items():
+            if v is None:
+                merged.pop(k, None)
+            else:
+                merged[k] = v
+        fields["options"] = json.dumps(merged)
     db.update("posts", post_id, **fields)
     worker.WAKE.set()
     return {"ok": True}
@@ -430,12 +543,15 @@ def post_now(post_id: int):
 
 @app.delete("/api/posts/{post_id}")
 def delete_post(post_id: int, keep_file: bool = False):
-    p = db.one("SELECT * FROM posts WHERE id=?", (post_id,))
-    if not p:
-        raise HTTPException(404)
-    if db.one("SELECT 1 FROM targets WHERE post_id=? AND status='running'", (post_id,)):
-        raise HTTPException(409, "Se está subiendo ahora mismo; espera a que termine")
-    db.x("DELETE FROM posts WHERE id=?", (post_id,))
+    with db.connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT * FROM posts WHERE id=?", (post_id,)).fetchone()
+        if not row:
+            raise HTTPException(404)
+        p = dict(row)
+        if con.execute("SELECT 1 FROM targets WHERE post_id=? AND status='running'", (post_id,)).fetchone():
+            raise HTTPException(409, "Se está subiendo ahora mismo; espera a que termine")
+        con.execute("DELETE FROM posts WHERE id=?", (post_id,))
     if not keep_file:
         safe_path = db.safe_child_path(db.VIDEOS_DIR, p["video_path"])
         if safe_path and safe_path.is_file():
@@ -446,23 +562,37 @@ def delete_post(post_id: int, keep_file: bool = False):
 @app.post("/api/targets/{target_id}/remote")
 async def update_remote(target_id: int, request: Request):
     """Cambia en la plataforma un vídeo ya publicado: visibilidad y/o título y descripción (de momento YouTube)."""
-    body = await request.json()
+    body = await _json_dict(request)
     t = db.one("SELECT * FROM targets WHERE id=?", (target_id,))
     if not t or t["status"] != "done" or not t["remote_id"]:
         raise HTTPException(400, "Este envío aún no está publicado")
     acc = db.one("SELECT * FROM accounts WHERE id=?", (t["account_id"],))
+    if not acc:
+        raise HTTPException(404, "Cuenta no encontrada")
     if acc["platform"] != "youtube":
         raise HTTPException(400, f"Editar vídeos publicados aún no está disponible para {acc['platform']}")
     post = db.one("SELECT * FROM posts WHERE id=?", (t["post_id"],))
+    if not post:
+        raise HTTPException(404, "Publicación no encontrada")
     texts = body.get("sync_text")
+    if texts:
+        sync_title, sync_desc, _ = youtube.format_title_description(post)
+    else:
+        sync_title, sync_desc = None, None
     try:
         privacy = youtube.update_video(acc, t["remote_id"], privacy=body.get("privacy"),
-                                       title=post["title"] if texts else None,
-                                       description=post["description"] if texts else None)
+                                       title=sync_title,
+                                       description=sync_desc)
     except (PermanentError, AuthError, RuntimeError) as e:
-        raise HTTPException(400, str(e)) from e
-    opts = db.loads(post["options"]) | {"yt_privacy": privacy}
-    db.update("posts", post["id"], options=json.dumps(opts))
+        raise HTTPException(400, app_secrets.redact(e)) from e
+    yt_count = db.one(
+        """SELECT COUNT(*) AS n FROM targets t JOIN accounts a ON a.id=t.account_id
+           WHERE t.post_id=? AND a.platform='youtube' AND t.status='done'""",
+        (post["id"],),
+    )["n"]
+    if yt_count == 1:
+        opts = db.loads_dict(post["options"]) | {"yt_privacy": privacy}
+        db.update("posts", post["id"], options=json.dumps(opts))
     db.log("info", f"YouTube actualizado ({privacy}{', textos' if texts else ''}): {t['url']}", post["id"], acc["id"])
     return {"ok": True, "privacy": privacy}
 
@@ -484,7 +614,7 @@ def post_frame(post_id: int, at: str = "end", w: int = 480):
 @app.post("/api/posts/{post_id}/thumbnail")
 async def post_thumbnail(post_id: int, request: Request):
     """Guarda el momento de la miniatura y, si ya está publicado en YouTube, la cambia allí."""
-    at = str((await request.json()).get("at", "end"))
+    at = str((await _json_dict(request)).get("at", "end"))
     p = db.one("SELECT * FROM posts WHERE id=?", (post_id,))
     if not p:
         raise HTTPException(404)
@@ -492,20 +622,31 @@ async def post_thumbnail(post_id: int, request: Request):
         thumbs.resolve(at, p["duration"])
     except ValueError as e:
         raise HTTPException(400, "Momento no válido") from e
-    db.update("posts", post_id, options=json.dumps(db.loads(p["options"]) | {"thumb_at": at}))
+    db.update("posts", post_id, options=json.dumps(db.loads_dict(p["options"]) | {"thumb_at": at}))
     done = db.q("""SELECT t.id FROM targets t JOIN accounts a ON a.id=t.account_id
                    WHERE t.post_id=? AND t.status='done' AND a.platform='youtube' AND t.remote_id IS NOT NULL""",
                 (post_id,))
     results = [worker.apply_thumbnail(r["id"]) for r in done]
     if done and not all(results):
-        err = db.one("SELECT error FROM targets WHERE id=?", (done[0]["id"],))["error"]
+        failed_id = next(r["id"] for r, ok in zip(done, results) if not ok)
+        err = (db.one("SELECT error FROM targets WHERE id=?", (failed_id,)) or {}).get("error")
         raise HTTPException(400, err or "No se pudo aplicar la miniatura")
     return {"ok": True, "applied": len(done)}
 
 
 @app.post("/api/targets/{target_id}/retry")
 def retry_target(target_id: int):
-    db.update("targets", target_id, status="pending", attempts=0, next_try_at=0, error=None)
+    with db.connect() as con:
+        cur = con.execute(
+            "UPDATE targets SET status='pending', attempts=0, next_try_at=0, error=NULL, resume=NULL, updated_at=? "
+            "WHERE id=? AND status IN ('error','cancelled')",
+            (time.time(), target_id),
+        )
+        if cur.rowcount != 1:
+            exists = con.execute("SELECT 1 FROM targets WHERE id=?", (target_id,)).fetchone()
+            if not exists:
+                raise HTTPException(404, "Envío no encontrado")
+            raise HTTPException(409, "Solo se pueden reintentar envíos con error o cancelados")
     worker.WAKE.set()
     return {"ok": True}
 
@@ -534,13 +675,31 @@ def templates():
 
 @app.post("/api/templates")
 async def save_template(request: Request):
-    b = await request.json()
-    vals = (b.get("name", "Plantilla"), b.get("title", ""), b.get("description", ""), b.get("tags", ""),
-            b.get("tiktok_caption", ""))
-    if b.get("id"):
-        db.x("UPDATE templates SET name=?, title=?, description=?, tags=?, tiktok_caption=? WHERE id=?",
-             (*vals, b["id"]))
-        return {"id": b["id"]}
+    b = await _json_dict(request)
+    for k in ("name", "title", "description", "tags", "tiktok_caption"):
+        if k in b and isinstance(b[k], (dict, list)):
+            raise HTTPException(400, f"Valor no válido para {k}")
+    if "name" not in b or b["name"] is None or not str(b["name"]).strip():
+        raise HTTPException(400, "El nombre de la plantilla es obligatorio")
+    vals = (
+        str(b["name"]).strip(),
+        "" if b.get("title") is None else str(b.get("title")),
+        "" if b.get("description") is None else str(b.get("description")),
+        "" if b.get("tags") is None else str(b.get("tags")),
+        "" if b.get("tiktok_caption") is None else str(b.get("tiktok_caption")),
+    )
+    if b.get("id") is not None:
+        raw_id = b["id"]
+        if isinstance(raw_id, (bool, float)) or not isinstance(raw_id, int) or not (1 <= raw_id <= _MAX_SQLITE_INT):
+            raise HTTPException(400, "ID de plantilla no válido")
+        with db.connect() as con:
+            cur = con.execute(
+                "UPDATE templates SET name=?, title=?, description=?, tags=?, tiktok_caption=? WHERE id=?",
+                (*vals, raw_id),
+            )
+            if cur.rowcount == 0:
+                raise HTTPException(404, "Plantilla no encontrada")
+        return {"id": raw_id}
     return {"id": db.x("INSERT INTO templates(name,title,description,tags,tiktok_caption) VALUES(?,?,?,?,?)", vals)}
 
 
@@ -552,25 +711,71 @@ def delete_template(tpl_id: int):
 
 @app.post("/api/settings")
 async def save_settings(request: Request):
-    body = await request.json()
-    for k in SECRET_KEYS:  # el valor enmascarado significa "sin cambios"
-        val = body.get(k)
-        if isinstance(val, str) and val.startswith("••"):
-            body.pop(k)
-        elif val is None:
-            body.pop(k, None)
+    body = await _json_dict(request)
+    for k, v in list(body.items()):
+        if k in SECRET_KEYS:  # el valor enmascarado significa "sin cambios"
+            if isinstance(v, (dict, list)):
+                raise HTTPException(400, f"Valor no válido para {k}")
+            if isinstance(v, str) and v.strip().startswith("••"):
+                body.pop(k)
+            elif v is None:
+                body.pop(k, None)
+        elif v is None or isinstance(v, (dict, list)):
+            raise HTTPException(400, f"Valor no válido para {k}")
     clean = {k: (v.strip() if isinstance(v, str) else v) for k, v in body.items()}
     if "meta_graph_version" in clean and clean["meta_graph_version"]:
         if not _META_VERSION_RE.match(str(clean["meta_graph_version"])):
             raise HTTPException(400, "Versión de Graph API no válida (usa formato v26.0)")
-    for url_key, allow_empty in (("public_url", False), ("app_link", True)):
+    for url_key, allow_empty in (("public_url", False), ("app_link", True),
+                                 ("tiktok_redirect_uri", True), ("meta_redirect_uri", True)):
         if url_key in clean:
             raw = str(clean[url_key] or "")
             if not raw and allow_empty:
                 continue
-            parsed = urlparse(raw)
-            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in raw):
                 raise HTTPException(400, f"URL no válida para {url_key} (usa http:// o https://)")
+            try:
+                parsed = urlparse(raw)
+                _ = parsed.port
+            except ValueError as exc:
+                raise HTTPException(400, f"URL no válida para {url_key} (usa http:// o https://)") from exc
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                raise HTTPException(400, f"URL no válida para {url_key} (usa http:// o https://)")
+    if "slots" in clean:
+        raw_slots = str(clean["slots"] or "")
+        if raw_slots:
+            normalized = []
+            for part in raw_slots.split(","):
+                item = part.strip()
+                if not item:
+                    continue
+                try:
+                    normalized.append(datetime.strptime(item, "%H:%M").strftime("%H:%M"))
+                except ValueError as exc:
+                    raise HTTPException(400, f"Hora no válida en slots: {item} (usa HH:MM)") from exc
+            clean["slots"] = ",".join(normalized)
+    if "max_attempts" in clean:
+        raw_ma = clean["max_attempts"]
+        if isinstance(raw_ma, bool):
+            raise HTTPException(400, "max_attempts debe ser un entero entre 1 y 20")
+        try:
+            ma = int(str(raw_ma))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "max_attempts debe ser un entero entre 1 y 20") from exc
+        if not 1 <= ma <= 20:
+            raise HTTPException(400, "max_attempts debe estar entre 1 y 20")
+        clean["max_attempts"] = str(ma)
+    if "delete_after_days" in clean:
+        raw_dad = clean["delete_after_days"]
+        if isinstance(raw_dad, bool):
+            raise HTTPException(400, "delete_after_days debe ser un entero >= 0")
+        try:
+            dad = int(str(raw_dad))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "delete_after_days debe ser un entero >= 0") from exc
+        if dad < 0:
+            raise HTTPException(400, "delete_after_days no puede ser negativo")
+        clean["delete_after_days"] = str(dad)
     db.set_settings(clean)
     return {"ok": True}
 
@@ -584,7 +789,7 @@ def series_references():
 
 def _series_summary(row):
     r = series_config.series_row(row)
-    r["running"] = r["id"] in series_scheduler.RUNNING or r["status"] == "running"
+    r["running"] = series_scheduler.is_running(r["id"]) or r["status"] == "running"
     r["next_publish_at"] = series_scheduler.next_publish(r) if r["enabled"] else None
     r.pop("content")
     return r
@@ -610,13 +815,24 @@ def get_series(series_id: int):
 
 @app.post("/api/series")
 async def create_series(request: Request):
-    body = await request.json()
-    src = series_scheduler.get(int(body["copy_from"])) if body.get("copy_from") else None
+    body = await _json_dict(request)
+    src = None
+    if body.get("copy_from") is not None and body.get("copy_from") != "":
+        raw_copy = body["copy_from"]
+        if isinstance(raw_copy, (bool, float)):
+            raise HTTPException(400, "copy_from no válido")
+        try:
+            copy_id = int(raw_copy)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise HTTPException(400, "copy_from no válido") from exc
+        if not (1 <= copy_id <= _MAX_SQLITE_INT):
+            raise HTTPException(400, "copy_from no válido")
+        src = series_scheduler.get(copy_id)
     base = {k: src[k] for k in ("country", "language", "timezone", "publish_time", "prepare_minutes", "weekdays",
                                 "options", "content")} if src else {}
     try:
         clean = series_config.validate_series({**base, **body, "enabled": 0, "account_ids": body.get("account_ids", [])})
-    except (ValueError, TypeError, KeyError) as exc:
+    except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise HTTPException(400, str(exc)) from exc
     now = time.time()
     cols = {**clean, "kind": "daily_series", "status": "paused", "message": "Lista para configurar.",
@@ -627,12 +843,14 @@ async def create_series(request: Request):
 
 @app.patch("/api/series/{series_id}")
 async def patch_series(series_id: int, request: Request):
+    if not (1 <= series_id <= _MAX_SQLITE_INT):
+        raise HTTPException(400, "ID de serie no válido")
     current = series_scheduler.get(series_id)
     if not current:
         raise HTTPException(404)
     try:
-        clean = series_config.validate_series(await request.json(), current)
-    except (ValueError, TypeError, KeyError) as exc:
+        clean = series_config.validate_series(await _json_dict(request), current)
+    except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise HTTPException(400, str(exc)) from exc
     if clean["enabled"] and not current["enabled"]:
         clean |= {"status": "waiting", "message": "Activa: se preparará antes de la próxima hora de publicación."}
@@ -644,7 +862,7 @@ async def patch_series(series_id: int, request: Request):
 
 @app.delete("/api/series/{series_id}")
 def delete_series(series_id: int):
-    if series_id in series_scheduler.RUNNING:
+    if series_scheduler.is_running(series_id):
         raise HTTPException(409, "Se está generando ahora mismo; espera a que termine")
     db.x("DELETE FROM series WHERE id=?", (series_id,))
     return {"ok": True}
@@ -669,11 +887,38 @@ def run_series(series_id: int, queue: bool = False, test: bool = False):
 
 
 @app.get("/api/series/{series_id}/video")
-def series_video(series_id: int):
+def series_video(series_id: int, preview: bool = False):
     s = series_scheduler.get(series_id)
     prefix = series_scheduler.VIDEO_PREFIX
     out_dir = series_scheduler.output_dir(s) if s else None
-    vids = sorted(out_dir.glob(f"{prefix}-*[0-9].mp4")) if out_dir else []
+    reg_re = re.compile(rf"{re.escape(prefix)}-\d{{4}}-\d{{2}}-\d{{2}}\.mp4")
+    prev_re = re.compile(rf"{re.escape(prefix)}-\d{{4}}-\d{{2}}-\d{{2}}-preview\.mp4")
+    if out_dir:
+        vids = sorted(
+            p for p in out_dir.glob(f"{prefix}-*[0-9].mp4")
+            if reg_re.fullmatch(p.name)
+            and (safe_p := db.safe_child_path(out_dir, p)) is not None
+            and safe_p.is_file()
+        )
+        if preview:
+            previews = sorted(
+                p for p in out_dir.glob(f"{prefix}-*-preview.mp4")
+                if prev_re.fullmatch(p.name)
+                and (safe_p := db.safe_child_path(out_dir, p)) is not None
+                and safe_p.is_file()
+            )
+            if previews:
+                def _vid_key(p: Path) -> tuple[str, int]:
+                    safe_p = db.safe_child_path(out_dir, p)
+                    try:
+                        mtime = safe_p.stat().st_mtime_ns if safe_p else -1
+                    except OSError:
+                        mtime = -1
+                    return (p.name[:len(prefix) + 11], mtime)
+                if not vids or _vid_key(previews[-1]) >= _vid_key(vids[-1]):
+                    vids = previews
+    else:
+        vids = []
     safe_vid = db.safe_child_path(out_dir, vids[-1]) if vids and out_dir else None
     if not safe_vid or not safe_vid.is_file():
         raise HTTPException(404, "Todavía no hay vídeo generado")
@@ -685,13 +930,18 @@ def series_sheet(series_id: int):
     s = series_scheduler.get(series_id)
     prefix = series_scheduler.VIDEO_PREFIX
     out_dir = series_scheduler.output_dir(s) if s else None
-    sheets = sorted(out_dir.glob(f"{prefix}-*-youtube.txt")) if out_dir else []
+    sheet_re = re.compile(rf"{re.escape(prefix)}-\d{{4}}-\d{{2}}-\d{{2}}-youtube\.txt")
+    sheets = (
+        sorted(p for p in out_dir.glob(f"{prefix}-*-youtube.txt") if sheet_re.fullmatch(p.name))
+        if out_dir
+        else []
+    )
     if not sheets or not out_dir:
         return {}
     safe_sheet = db.safe_child_path(out_dir, sheets[-1])
     if not safe_sheet or not safe_sheet.is_file():
         return {}
-    guion = db.safe_child_path(out_dir, safe_sheet.with_name(safe_sheet.name.replace("-youtube.txt", "-guion.txt")))
+    guion = db.safe_child_path(out_dir, safe_sheet.with_name(safe_sheet.name.removesuffix("-youtube.txt") + "-guion.txt"))
     date_part = safe_sheet.name[len(prefix) + 1:len(prefix) + 11]
     return {**series_scheduler.read_sheet(safe_sheet), "date": date_part,
             "script": guion.read_text(encoding="utf-8") if guion and guion.is_file() else ""}
@@ -706,9 +956,16 @@ def logs(limit: int = 300, level: str = ""):
 
 
 @app.get("/api/backup")
-def download_backup():
-    db.backup()
-    latest = sorted(db.BACKUP_DIR.glob("autoshorts-*.db"))[-1]
+def download_backup(request: Request):
+    if (request.headers.get("sec-fetch-site") or "").lower() == "cross-site":
+        raise HTTPException(403, "Solicitud cross-site no permitida")
+    today_backup = db.BACKUP_DIR / time.strftime("autoshorts-%Y%m%d.db")
+    if not today_backup.is_file() or (time.time() - today_backup.stat().st_mtime) > 60:
+        db.backup()
+    backups = sorted(db.BACKUP_DIR.glob("autoshorts-*.db"))
+    if not backups:
+        raise HTTPException(404)
+    latest = backups[-1]
     safe_latest = db.safe_child_path(db.BACKUP_DIR, latest)
     if not safe_latest or not safe_latest.is_file():
         raise HTTPException(404)

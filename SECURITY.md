@@ -16,21 +16,24 @@ to the repository maintainer.
   include the `x-autoshorts: 1` header.
 - **Encryption at rest (`app/secrets.py`):** OAuth client secrets (`youtube_client_secret`,
   `tiktok_client_secret`, `meta_app_secret`) and account tokens (`access_token`, `refresh_token`)
-  are encrypted with authenticated Fernet encryption (`AES-128-CBC` + `HMAC-SHA256`, stored with
-  the `enc:v1:` prefix) before writing to `data/autoshorts.db`.
-  - Key source priority: `AUTOSHORTS_MASTER_KEY` environment variable (valid Fernet key or
-    passphrase stretched via SHA-256), or an auto-generated key stored at
-    `<AUTOSHORTS_DATA>/.secret.key`.
+  are encrypted with authenticated Fernet encryption (`AES-128-CBC` + `HMAC-SHA256`) before writing
+  to `data/autoshorts.db`.
+  - Key source priority: `AUTOSHORTS_MASTER_KEY` environment variable (raw base64 Fernet key stored
+    with `enc:v1:`, or an arbitrary passphrase derived via PBKDF2-HMAC-SHA256 with 600,000 iterations
+    and a fixed domain-separated salt stored with `enc:v2:`), or an auto-generated key stored at
+    `<AUTOSHORTS_DATA>/.secret.key` (`enc:v1:`). Legacy `enc:v1:` SHA-256 passphrase ciphertexts
+    remain decryptable for backward compatibility.
   - Existing legacy plaintext rows in SQLite are automatically encrypted on startup.
   - Decryption failures (e.g., wrong master key or missing key file) fail clearly without leaking
     key material or plaintext.
 - **Strict file & directory permissions:** On startup, after secret updates, and after creating
-  backups, AutoShorts enforces mode `0700` on `data/`, `data/videos/`, and `data/backups/`, and
-  mode `0600` on `autoshorts.db` (plus `-wal`/`-shm` when present), `.secret.key`, and all backup
-  files in `data/backups/`.
+  backups, AutoShorts enforces mode `0700` on `data/`, `data/videos/`, `data/backups/`, and
+  `data/thumbs/`, and mode `0600` on `autoshorts.db` (plus `-wal`/`-shm` when present),
+  `.secret.key`, and all backup files in `data/backups/`.
 - **No plaintext exposure in API or logs:** `/api/state` masks all secret fields and never returns
-  account tokens; `db.log()` and HTTP error helpers redact `enc:v1:` tokens, `Bearer` headers, and
-  common secret/token key-value patterns.
+  account tokens; `db.log()` and HTTP error helpers redact `enc:v1:` / `enc:v2:` tokens (preserving
+  the version prefix), `Authorization: Bearer/OAuth/Basic` headers (plus standalone `Bearer`
+  tokens), quoted/unquoted secret key-value pairs, and `code=` OAuth query values.
 - **No built-in user login:** AutoShorts is designed for single-user local or private-network use.
   Do not expose it directly to the public internet without adding authentication and TLS in front
   of it.

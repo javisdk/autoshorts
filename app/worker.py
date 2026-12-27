@@ -10,14 +10,30 @@ from pathlib import Path
 
 import requests
 
-from . import db, facebook, instagram, thumbs, tiktok, youtube
+from . import db, facebook, instagram, secrets as app_secrets, thumbs, tiktok, youtube
 from .common import AuthError, PermanentError
 
 PLATFORMS = {"youtube": youtube, "tiktok": tiktok, "instagram": instagram, "facebook": facebook}
 PROGRESS = {}           # target_id -> 0..1 (solo para la UI)
+_progress_lock = threading.Lock()
 STATE = {"heartbeat": 0, "current": None}
 WAKE = threading.Event()  # la API lo activa al encolar "publicar ahora"
 _last_maintenance = 0
+
+
+def set_progress(target_id, frac):
+    with _progress_lock:
+        PROGRESS[target_id] = frac
+
+
+def clear_progress(target_id):
+    with _progress_lock:
+        PROGRESS.pop(target_id, None)
+
+
+def snapshot_progress():
+    with _progress_lock:
+        return dict(PROGRESS)
 
 
 def start(stop: threading.Event):
@@ -62,63 +78,95 @@ def tick():
 
 def _load(target_id):
     t = db.one("SELECT * FROM targets WHERE id=?", (target_id,))
+    if not t:
+        return None, None, None
     return t, db.one("SELECT * FROM posts WHERE id=?", (t["post_id"],)), \
         db.one("SELECT * FROM accounts WHERE id=?", (t["account_id"],))
 
 
 def process(target_id):
     t, post, acc = _load(target_id)
+    if not t or not post or not acc:
+        return
+    with db.connect() as con:
+        cur = con.execute(
+            "UPDATE targets SET status='running', attempts=attempts+1, error=NULL, updated_at=? "
+            "WHERE id=? AND status='pending'",
+            (time.time(), target_id),
+        )
+        if cur.rowcount != 1:
+            return
+        attempts = con.execute("SELECT attempts FROM targets WHERE id=?", (target_id,)).fetchone()["attempts"]
     label = f"«{post['title'] or post['original_name']}» → {acc['platform']} {acc['name']}"
-    attempts = t["attempts"] + 1
-    db.update("targets", t["id"], status="running", attempts=attempts, error=None)
     STATE["current"] = target_id
-    PROGRESS[target_id] = 0.0
+    set_progress(target_id, 0.0)
     db.log("info", f"Subiendo {label} (intento {attempts})", post["id"], acc["id"])
 
     def progress(frac):
-        PROGRESS[target_id] = frac
+        set_progress(target_id, frac)
 
+    yt_done_url = None
+    other_processing = False
     try:
-        if not Path(post["video_path"]).exists():
-            raise PermanentError("El archivo de vídeo ya no existe en disco")
+        safe_video = db.safe_child_path(db.VIDEOS_DIR, post["video_path"])
+        if not safe_video or not safe_video.is_file():
+            raise PermanentError("El archivo de vídeo ya no existe en disco o la ruta no es válida")
+        post = post | {"video_path": str(safe_video)}
         if acc["platform"] == "youtube":
             vid, url = youtube.upload(acc, post, t, progress)
             db.update("targets", t["id"], status="done", remote_id=vid, url=url)
-            db.log("info", f"Publicado {label}: {url}", post["id"], acc["id"])
-            apply_thumbnail(t["id"])
-            publish_at = float(db.loads(post["options"]).get("yt_publish_at") or 0)
-            if publish_at > time.time():
-                note = time.strftime("Programado en YouTube: se hace público el %d/%m a las %H:%M", time.localtime(publish_at))
-                err = db.one("SELECT error FROM targets WHERE id=?", (t["id"],))["error"]
-                db.update("targets", t["id"], error=" · ".join(x for x in (note, err) if x))
+            yt_done_url = url
         else:
             pid = PLATFORMS[acc["platform"]].upload(acc, post, t, progress)
             db.update("targets", t["id"], status="processing", remote_id=pid, next_try_at=time.time() + 15)
-            db.log("info", f"{acc['platform'].capitalize()} procesando {label}", post["id"], acc["id"])
+            other_processing = True
     except AuthError as e:
+        safe_err = app_secrets.redact(e)
         # La cuenta se marca para reconectar; el envío queda pendiente y saldrá solo al reconectar.
-        db.update("accounts", acc["id"], status="reauth", last_error=str(e))
-        db.update("targets", t["id"], status="pending", attempts=attempts - 1, error=f"Esperando reconexión: {e}")
-        db.log("error", f"Cuenta {acc['name']} necesita reconexión: {e}", post["id"], acc["id"])
+        db.update("accounts", acc["id"], status="reauth", last_error=safe_err)
+        db.update("targets", t["id"], status="pending", attempts=max(0, attempts - 1), error=f"Esperando reconexión: {safe_err}")
+        db.log("error", f"Cuenta {acc['name']} necesita reconexión: {safe_err}", post["id"], acc["id"])
     except PermanentError as e:
-        db.update("targets", t["id"], status="error", error=str(e))
-        db.log("error", f"Error definitivo en {label}: {e}", post["id"], acc["id"])
+        safe_err = app_secrets.redact(e)
+        db.update("targets", t["id"], status="error", error=safe_err)
+        db.log("error", f"Error definitivo en {label}: {safe_err}", post["id"], acc["id"])
     except (requests.ConnectionError, requests.Timeout) as e:
         # Sin internet: no cuenta como intento.
-        db.update("targets", t["id"], status="pending", attempts=attempts - 1,
+        db.update("targets", t["id"], status="pending", attempts=max(0, attempts - 1),
                   next_try_at=time.time() + 120, error=f"Sin conexión, reintento en 2 min ({type(e).__name__})")
         db.log("warn", f"Sin conexión subiendo {label}", post["id"], acc["id"])
     except Exception as e:
-        _retry(t, attempts, str(e), label, post, acc)
+        _retry(t, attempts, app_secrets.redact(e), label, post, acc)
+    else:
+        try:
+            if yt_done_url is not None:
+                db.log("info", f"Publicado {label}: {yt_done_url}", post["id"], acc["id"])
+                apply_thumbnail(t["id"])
+                publish_at = youtube.parse_publish_at(db.loads_dict(post["options"]))
+                if publish_at > time.time() + youtube.PUBLISH_AT_MIN_LEAD:
+                    note = time.strftime("Programado en YouTube: se hace público el %d/%m a las %H:%M", time.localtime(publish_at))
+                    err = (db.one("SELECT error FROM targets WHERE id=?", (t["id"],)) or {}).get("error")
+                    db.update("targets", t["id"], error=" · ".join(x for x in (note, err) if x))
+            elif other_processing:
+                db.log("info", f"{acc['platform'].capitalize()} procesando {label}", post["id"], acc["id"])
+        except Exception as e:
+            try:
+                db.log("warn", f"Error tras subir {label}: {app_secrets.redact(e)}", post["id"], acc["id"])
+            except Exception:
+                pass
     finally:
         STATE["current"] = None
-        PROGRESS.pop(target_id, None)
+        clear_progress(target_id)
 
 
 def _retry(t, attempts, msg, label, post, acc):
-    max_attempts = int(db.setting("max_attempts") or 6)
+    msg = app_secrets.redact(msg)
+    try:
+        max_attempts = max(1, int(db.setting("max_attempts") or 6))
+    except (TypeError, ValueError):
+        max_attempts = 6
     if "quota" in msg.lower():  # cuota diaria de YouTube: esperar sin gastar intentos
-        db.update("targets", t["id"], status="pending", attempts=attempts - 1, next_try_at=time.time() + 3 * 3600,
+        db.update("targets", t["id"], status="pending", attempts=max(0, attempts - 1), next_try_at=time.time() + 3 * 3600,
                   error="Cuota de la API agotada; reintento en 3 h")
         db.log("warn", f"Cuota agotada en {label}", post["id"], acc["id"])
     elif attempts < max_attempts:
@@ -132,18 +180,25 @@ def _retry(t, attempts, msg, label, post, acc):
 
 def poll(target_id):
     t, post, acc = _load(target_id)
+    if not t or not post or not acc:
+        return
     try:
         finished, url, note = PLATFORMS[acc["platform"]].status(acc, t["remote_id"])
     except PermanentError as e:
-        db.update("targets", t["id"], status="error", error=str(e))
-        db.log("error", str(e), post["id"], acc["id"])
+        safe_err = app_secrets.redact(e)
+        db.update("targets", t["id"], status="error", error=safe_err)
+        db.log("error", safe_err, post["id"], acc["id"])
         return
     except AuthError as e:
-        db.update("accounts", acc["id"], status="reauth", last_error=str(e))
-        db.update("targets", t["id"], next_try_at=time.time() + 600, error=f"Esperando reconexión: {e}"[:500])
+        safe_err = app_secrets.redact(e)
+        db.update("accounts", acc["id"], status="reauth", last_error=safe_err)
+        db.x("UPDATE targets SET next_try_at=?, error=? WHERE id=?",
+             (time.time() + 600, f"Esperando reconexión: {safe_err}"[:500], t["id"]))
         return
     except Exception as e:
-        db.update("targets", t["id"], next_try_at=time.time() + 60, error=f"Consultando estado: {e}"[:500])
+        safe_err = app_secrets.redact(e)
+        db.x("UPDATE targets SET next_try_at=?, error=? WHERE id=?",
+             (time.time() + 60, f"Consultando estado: {safe_err}"[:500], t["id"]))
         return
     if finished:
         db.update("targets", t["id"], status="done", url=url, error=note)
@@ -161,11 +216,13 @@ def sync_account(acc):
         PLATFORMS[acc["platform"]].sync(acc)
         return True
     except AuthError as e:
-        db.update("accounts", acc["id"], status="reauth", last_error=str(e))
-        db.log("error", f"Cuenta {acc['name']} necesita reconexión: {e}", account_id=acc["id"])
+        safe_err = app_secrets.redact(e)
+        db.update("accounts", acc["id"], status="reauth", last_error=safe_err)
+        db.log("error", f"Cuenta {acc['name']} necesita reconexión: {safe_err}", account_id=acc["id"])
     except Exception as e:
-        db.update("accounts", acc["id"], last_error=str(e)[:500])
-        db.log("warn", f"No se pudo sincronizar {acc['name']}: {e}", account_id=acc["id"])
+        safe_err = app_secrets.redact(e)
+        db.update("accounts", acc["id"], last_error=safe_err[:500])
+        db.log("warn", f"No se pudo sincronizar {acc['name']}: {safe_err}", account_id=acc["id"])
     return False
 
 
@@ -176,8 +233,14 @@ def maintenance():
         if acc["platform"] == "tiktok" and acc["refresh_expires_at"] and acc["refresh_expires_at"] - now < 30 * 86400:
             try:
                 tiktok.refresh(acc)
+            except AuthError as e:
+                safe_err = app_secrets.redact(e)
+                db.update("accounts", acc["id"], status="reauth", last_error=safe_err)
+                db.log("error", f"Cuenta TikTok {acc['name']} necesita reconexión: {safe_err}", account_id=acc["id"])
+                continue
             except Exception as e:
-                db.log("warn", f"No se pudo renovar TikTok {acc['name']}: {e}", account_id=acc["id"])
+                db.log("warn", f"No se pudo renovar TikTok {acc['name']}: {app_secrets.redact(e)}", account_id=acc["id"])
+                continue
         if now - (acc["synced_at"] or 0) > 6 * 3600:
             sync_account(acc)
 
@@ -187,15 +250,24 @@ def maintenance():
         db.backup()
     db.x("DELETE FROM logs WHERE ts < ?", (now - 60 * 86400,))
 
-    days = int(db.setting("delete_after_days") or 0)
+    try:
+        days = int(db.setting("delete_after_days") or 0)
+    except ValueError:
+        days = 0
     if days > 0:
         for p in db.q("""SELECT p.id, p.video_path FROM posts p WHERE p.scheduled_at < ?
                          AND NOT EXISTS (SELECT 1 FROM targets t WHERE t.post_id=p.id
                                          AND t.status NOT IN ('done','cancelled'))""", (now - days * 86400,)):
             safe_path = db.safe_child_path(db.VIDEOS_DIR, p["video_path"])
             if safe_path and safe_path.is_file():
-                safe_path.unlink()
-                db.log("info", f"Borrado vídeo local ya publicado: {safe_path.name}", p["id"])
+                try:
+                    safe_path.unlink()
+                except FileNotFoundError:
+                    continue
+                except OSError as e:
+                    db.log("warn", f"No se pudo borrar vídeo local {safe_path.name}: {app_secrets.redact(e)}", p["id"])
+                else:
+                    db.log("info", f"Borrado vídeo local ya publicado: {safe_path.name}", p["id"])
 
 
 def check_youtube_published(now=None):
@@ -211,31 +283,43 @@ def check_youtube_published(now=None):
         by_acc.setdefault(r["account_id"], []).append(r)
     for acc_id, items in by_acc.items():
         acc = db.one("SELECT * FROM accounts WHERE id=?", (acc_id,))
+        if not acc:
+            continue
         try:
             alive = youtube.existing(acc, [r["remote_id"] for r in items])
         except Exception as e:
-            db.log("warn", f"No se pudo comprobar los vídeos de {acc['name']}: {e}", account_id=acc_id)
+            db.log("warn", f"No se pudo comprobar los vídeos de {acc['name'] if acc else acc_id}: {e}", account_id=acc_id)
             continue
         for r in items:
             if r["remote_id"] not in alive:
                 db.update("targets", r["id"], status="cancelled", error="Ya no está en YouTube (se borró)")
                 db.log("info", f"El vídeo {r['remote_id']} se borró en YouTube", r["post_id"], acc_id)
-            elif db.loads(r["options"]).get("yt_privacy") != alive[r["remote_id"]]:
-                db.update("posts", r["post_id"], options=json.dumps(db.loads(r["options"]) | {"yt_privacy": alive[r["remote_id"]]}))
+            elif db.loads_dict(r["options"]).get("yt_privacy") != alive[r["remote_id"]]:
+                yt_count = db.one(
+                    """SELECT COUNT(*) AS n FROM targets t JOIN accounts a ON a.id=t.account_id
+                       WHERE t.post_id=? AND a.platform='youtube' AND t.status='done'""",
+                    (r["post_id"],),
+                )["n"]
+                if yt_count == 1:
+                    db.update("posts", r["post_id"], options=json.dumps(db.loads_dict(r["options"]) | {"yt_privacy": alive[r["remote_id"]]}))
 
 
 def apply_thumbnail(target_id):
     """Pone en YouTube la miniatura elegida (por defecto el último fotograma). Si falla, lo deja anotado en el
     envío sin marcarlo como error: el vídeo está publicado y la miniatura se puede reintentar desde el panel."""
     t, post, acc = _load(target_id)
-    if acc["platform"] != "youtube" or not t["remote_id"] or not Path(post["video_path"]).exists():
+    if not t or not post or not acc or acc["platform"] != "youtube" or not t["remote_id"]:
         return False
-    at = db.loads(post["options"]).get("thumb_at", "end")
+    safe_video = db.safe_child_path(db.VIDEOS_DIR, post["video_path"])
+    if not safe_video or not safe_video.is_file():
+        return False
+    at = db.loads_dict(post["options"]).get("thumb_at", "end")
     try:
-        youtube.set_thumbnail(acc, t["remote_id"], thumbs.frame(post["video_path"], at, post["duration"]))
+        youtube.set_thumbnail(acc, t["remote_id"], thumbs.frame(safe_video, at, post["duration"]))
     except Exception as e:
-        db.update("targets", t["id"], error=f"Miniatura no aplicada: {e}"[:500])
-        db.log("warn", f"Miniatura no aplicada en {t['url']}: {e}", post["id"], acc["id"])
+        safe_err = app_secrets.redact(e)
+        db.update("targets", t["id"], error=f"Miniatura no aplicada: {safe_err}"[:500])
+        db.log("warn", f"Miniatura no aplicada en {t['url']}: {safe_err}", post["id"], acc["id"])
         return False
     db.update("targets", t["id"], error=None)
     db.log("info", f"Miniatura aplicada ({'último fotograma' if at == 'end' else at}) en {t['url']}", post["id"], acc["id"])

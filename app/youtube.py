@@ -1,11 +1,13 @@
 """YouTube Data API v3 vía REST directo (sin SDK de Google: menos dependencias que se rompan).
 Subida reanudable: si se corta o se reinicia el PC, continúa desde el último byte confirmado."""
 import json
+import math
 import os
+import re
 import time
 from urllib.parse import urlencode, urlparse
 
-from . import db
+from . import db, thumbs
 from .common import AuthError, PermanentError, TIMEOUT, raise_for, session
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -16,6 +18,31 @@ EDIT_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"  # editar víde
 SCOPES = ("https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly "
           + EDIT_SCOPE)
 CHUNK = 8 * 1024 * 1024  # múltiplo de 256 KiB, como exige Google
+PUBLISH_AT_MIN_LEAD = 120  # margen mínimo en segundos para programar publishAt en YouTube
+
+
+def _validate_upload_url(url: str, label: str) -> bool:
+    """Parse and validate a YouTube resumable upload URL.
+
+    Raises ``PermanentError`` if malformed; returns ``False`` if scheme, host,
+    port, or userinfo are disallowed.
+    """
+    if not isinstance(url, str) or not url or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in url):
+        raise PermanentError(f"{label}: URL de subida no válida")
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise PermanentError(f"{label}: URL de subida no válida") from exc
+    host = (parsed.hostname or "").lower()
+    return (
+        parsed.scheme == "https"
+        and bool(host)
+        and (host == "googleapis.com" or host.endswith(".googleapis.com"))
+        and port in (None, 443)
+        and parsed.username is None
+        and parsed.password is None
+    )
 
 
 def redirect_uri():
@@ -74,9 +101,11 @@ def access_token(acc):
     if not acc["refresh_token"]:
         raise AuthError("Sin refresh token; reconecta la cuenta")
     tok = _token_request({"refresh_token": acc["refresh_token"], "grant_type": "refresh_token"})
+    expires_at = time.time() + tok.get("expires_in", 3600)
     db.update("accounts", acc["id"], access_token=tok["access_token"],
-              token_expires_at=time.time() + tok.get("expires_in", 3600))
+              token_expires_at=expires_at)
     acc["access_token"] = tok["access_token"]
+    acc["token_expires_at"] = expires_at
     return tok["access_token"]
 
 
@@ -101,32 +130,66 @@ def sync(acc):
         db.update("accounts", acc["id"], synced_at=time.time(), status="ok", last_error=None, **_profile_fields(ch))
 
 
+def parse_publish_at(opts: dict) -> float:
+    """Return a finite positive Unix timestamp for yt_publish_at, or 0.0 if unset/invalid."""
+    raw = opts.get("yt_publish_at") if isinstance(opts, dict) else None
+    if isinstance(raw, bool) or raw in (None, ""):
+        return 0.0
+    try:
+        ts = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(ts) or ts <= 0:
+        return 0.0
+    try:
+        time.gmtime(ts)
+        time.localtime(ts)
+    except (OSError, OverflowError, ValueError):
+        return 0.0
+    return ts
+
+
+def format_title_description(post, opts=None):
+    """Format (title, description, tags) consistently for upload and remote sync."""
+    opts = db.loads(post.get("options")) if opts is None else opts
+    title = (post.get("title") or post.get("original_name") or "Short").strip()
+    vertical = not (post.get("width") and post.get("height") and post["width"] > post["height"])
+    if (db.setting("youtube_add_shorts_tag") == "1" and vertical and not opts.get("yt_no_shorts_tag")
+            and "#shorts" not in (title + (post.get("description") or "")).lower()):
+        title = (title[:91] + " #Shorts") if len(title) > 91 else title + " #Shorts"
+    tags = [t.strip().lstrip("#") for t in (post.get("tags") or "").replace(",", " ").split() if t.strip()]
+    hashtags = " ".join("#" + t for t in tags)
+    # Etiquetas de búsqueda (no se muestran): frases separadas por comas, sin añadirlas como hashtags.
+    tags += [t.strip() for t in (opts.get("yt_tags") or "").split(",") if t.strip()]
+    description = "\n\n".join(p for p in [post.get("description") or "", hashtags] if p)
+    return title, description, tags
+
+
 def upload(acc, post, target, progress):
     """Sube el vídeo. Devuelve (video_id, url)."""
     opts = db.loads(post["options"])
     token = access_token(acc)
-    path, size = post["video_path"], os.path.getsize(post["video_path"])
+    safe_path = db.safe_child_path(db.VIDEOS_DIR, post["video_path"])
+    if not safe_path or not safe_path.is_file():
+        raise PermanentError("El archivo de vídeo no existe o está fuera del directorio permitido")
+    path, size = str(safe_path), safe_path.stat().st_size
     s = session()
 
-    title = (post["title"] or post["original_name"] or "Short").strip()
-    vertical = not (post.get("width") and post.get("height") and post["width"] > post["height"])
-    if (db.setting("youtube_add_shorts_tag") == "1" and vertical and not opts.get("yt_no_shorts_tag")
-            and "#shorts" not in (title + (post["description"] or "")).lower()):
-        title = (title[:91] + " #Shorts") if len(title) > 91 else title + " #Shorts"
-    tags = [t.strip().lstrip("#") for t in (post["tags"] or "").replace(",", " ").split() if t.strip()]
-    hashtags = " ".join("#" + t for t in tags)
-    # Etiquetas de búsqueda (no se muestran): frases separadas por comas, sin añadirlas como hashtags.
-    tags += [t.strip() for t in (opts.get("yt_tags") or "").split(",") if t.strip()]
-    description = "\n\n".join(p for p in [post["description"] or "", hashtags] if p)
+    title, description, tags = format_title_description(post, opts)
 
     upload_url = target["resume"]
     offset = 0
     if upload_url:  # ¿sesión previa a medio subir?
-        offset = _query_offset(s, upload_url, token, size)
+        try:
+            offset = _query_offset(s, upload_url, token, size)
+        except PermanentError:
+            db.update("targets", target["id"], resume=None)
+            offset = None
         if isinstance(offset, str):  # ya se había completado antes del corte
             db.update("targets", target["id"], resume=None)
             return offset, video_url(offset, post)
         if offset is None:
+            db.update("targets", target["id"], resume=None)
             upload_url = None
     if not upload_url:
         meta = {
@@ -140,38 +203,52 @@ def upload(acc, post, target, progress):
             meta["snippet"] |= {"defaultLanguage": opts["language"], "defaultAudioLanguage": opts["language"]}
         # Aviso de «contenido alterado o sintético»: se declara siempre de forma explícita (por defecto, no).
         meta["status"]["containsSyntheticMedia"] = bool(opts.get("yt_synthetic"))
-        publish_at = float(opts.get("yt_publish_at") or 0)
-        if publish_at > time.time() + 120:
+        publish_at = parse_publish_at(opts)
+        if publish_at > time.time() + PUBLISH_AT_MIN_LEAD:
             # Programado en YouTube: se sube ya como privado y YouTube lo hace público a esa hora, aunque este PC
             # esté apagado o sin red en ese momento.
             meta["status"]["privacyStatus"] = "private"
             meta["status"]["publishAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(publish_at))
         r = s.post(UPLOAD, params={"uploadType": "resumable", "part": "snippet,status"}, json=meta, timeout=TIMEOUT,
+                   allow_redirects=False,
                    headers={"Authorization": f"Bearer {token}", "X-Upload-Content-Length": str(size),
                             "X-Upload-Content-Type": "video/*"})
         raise_for(r, "iniciar subida YouTube")
-        upload_url = r.headers["Location"]
-        if urlparse(upload_url).scheme != "https":
-            raise PermanentError("YouTube devolvió una URL de subida no HTTPS")
+        if not (200 <= r.status_code < 300):
+            raise RuntimeError(f"iniciar subida YouTube: HTTP inesperado {r.status_code}")
+        upload_url = r.headers.get("Location")
+        if not upload_url:
+            raise RuntimeError("iniciar subida YouTube: falta la cabecera Location")
+        if not _validate_upload_url(upload_url, "YouTube"):
+            raise PermanentError("YouTube devolvió una URL de subida no segura")
         db.update("targets", target["id"], resume=upload_url)
         offset = 0
 
     with open(path, "rb") as f:
         while True:
+            token = access_token(acc)
             f.seek(offset)
             chunk = f.read(CHUNK)
             end = offset + len(chunk) - 1
-            r = s.put(upload_url, data=chunk, timeout=TIMEOUT,
+            r = s.put(upload_url, data=chunk, timeout=TIMEOUT, allow_redirects=False,
                       headers={"Authorization": f"Bearer {token}", "Content-Range": f"bytes {offset}-{end}/{size}"})
             if r.status_code == 308:
-                rng = r.headers.get("Range")
-                offset = int(rng.split("-")[1]) + 1 if rng else 0
+                offset = _parse_range_offset(r.headers.get("Range"))
                 progress(offset / size)
                 continue
-            if r.status_code == 404:  # sesión de subida caducada
+            if r.status_code == 404:  # sesión de subida caducada: reintentar desde byte 0
                 db.update("targets", target["id"], resume=None)
+                raise RuntimeError("Subida YouTube: sesión de subida caducada (HTTP 404); se reintentará desde cero")
             raise_for(r, "subida YouTube")
-            vid = r.json()["id"]
+            if not (200 <= r.status_code < 300):
+                raise RuntimeError(f"subida YouTube: HTTP inesperado {r.status_code}")
+            try:
+                body = r.json()
+            except ValueError as exc:
+                raise RuntimeError("subida YouTube: respuesta JSON no válida") from exc
+            vid = body.get("id") if isinstance(body, dict) else None
+            if not vid:
+                raise RuntimeError("subida YouTube: respuesta sin id de vídeo")
             db.update("targets", target["id"], resume=None)
             return vid, video_url(vid, post)
 
@@ -188,16 +265,33 @@ def _fit_tags(tags):
     return out
 
 
+def _parse_range_offset(rng: str | None) -> int:
+    if not rng:
+        return 0
+    m = re.search(r"bytes=\d+-(\d+)", rng)
+    return int(m.group(1)) + 1 if m else 0
+
+
 def _query_offset(s, url, token, size):
-    if urlparse(url).scheme != "https":
+    if not _validate_upload_url(url, "URL de reanudación de YouTube"):
         return None
-    r = s.put(url, headers={"Authorization": f"Bearer {token}", "Content-Range": f"bytes */{size}"}, timeout=TIMEOUT)
+    r = s.put(url, headers={"Authorization": f"Bearer {token}", "Content-Range": f"bytes */{size}"},
+              timeout=TIMEOUT, allow_redirects=False)
     if r.status_code == 308:
-        rng = r.headers.get("Range")
-        return int(rng.split("-")[1]) + 1 if rng else 0
-    if r.status_code in (200, 201):
-        return r.json()["id"]
-    return None  # sesión caducada: empezar de cero
+        return _parse_range_offset(r.headers.get("Range"))
+    if 200 <= r.status_code < 300:
+        try:
+            body = r.json()
+        except ValueError as exc:
+            raise RuntimeError("estado subida YouTube: respuesta JSON no válida") from exc
+        vid = body.get("id") if isinstance(body, dict) else None
+        if not vid:
+            raise RuntimeError("estado subida YouTube: respuesta sin id de vídeo")
+        return vid
+    if r.status_code in (404, 410):
+        return None  # sesión caducada: empezar de cero
+    raise_for(r, "estado subida YouTube")
+    return None
 
 
 def can_edit(acc):
@@ -261,10 +355,14 @@ THUMBS = "https://www.googleapis.com/upload/youtube/v3/thumbnails/set"
 
 def set_thumbnail(acc, video_id, image_path):
     """Sube la miniatura. YouTube exige el canal verificado por teléfono (youtube.com/verify)."""
-    with open(image_path, "rb") as f:
+    safe_img = db.safe_child_path(thumbs.CACHE, image_path)
+    if not safe_img or not safe_img.is_file():
+        raise PermanentError("Ruta de miniatura no válida o inexistente")
+    with open(safe_img, "rb") as f:
         r = session().post(THUMBS, params={"videoId": video_id}, data=f.read(), timeout=TIMEOUT,
+                           allow_redirects=False,
                            headers={"Authorization": f"Bearer {access_token(acc)}", "Content-Type": "image/jpeg"})
-    if r.status_code in (403, 307) or "verif" in r.text.lower() and r.status_code >= 400:
+    if r.status_code == 307 or (r.status_code >= 400 and "verif" in r.text.lower()):
         raise PermanentError("YouTube no deja poner miniaturas personalizadas hasta verificar el canal por teléfono "
                              "en youtube.com/verify (puede tardar hasta 24 h en activarse)")
     raise_for(r, "miniatura YouTube")

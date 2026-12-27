@@ -21,7 +21,9 @@ def session():
 
 
 def raise_for(resp, what):
-    """Clasifica errores HTTP: 401 -> AuthError, 4xx -> PermanentError, resto -> reintentable."""
+    """Clasifica errores HTTP: 3xx -> reintentable, 401 -> AuthError, 4xx -> PermanentError, resto -> reintentable."""
+    if 300 <= resp.status_code < 400:
+        raise RuntimeError(f"Redirección inesperada ({resp.status_code}) en {what}")
     if resp.status_code < 400:
         return
     body = app_secrets.redact(resp.text[:600])

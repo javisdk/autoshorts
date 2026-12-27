@@ -136,6 +136,11 @@ DEFAULTS = {
 }
 
 
+def _fchmod_if_supported(fd: int, mode: int) -> None:
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, mode)
+
+
 def _chmod_if_exists(path: Path, mode: int) -> None:
     try:
         if path.exists() and not path.is_symlink():
@@ -177,6 +182,8 @@ def secure_permissions() -> None:
 @contextmanager
 def connect():
     """Conexión que hace commit (o rollback si hay error) y siempre se cierra."""
+    if DB_PATH.is_symlink():
+        raise RuntimeError(f"Database path {DB_PATH.name} must not be a symlink.")
     con = sqlite3.connect(DB_PATH, timeout=30)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys=ON")
@@ -192,6 +199,8 @@ def init():
         d.mkdir(parents=True, exist_ok=True)
     secure_permissions()
     app_secrets.ensure_key(DATA_DIR)
+    if DB_PATH.is_symlink():
+        raise RuntimeError(f"Database path {DB_PATH.name} must not be a symlink.")
     if not DB_PATH.exists():
         try:
             fd = os.open(DB_PATH, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -363,7 +372,7 @@ def backup():
     dest = BACKUP_DIR / time.strftime("autoshorts-%Y%m%d.db")
     fd, tmp_name = tempfile.mkstemp(prefix=".autoshorts-backup-", suffix=".db", dir=str(BACKUP_DIR))
     try:
-        os.fchmod(fd, 0o600)
+        _fchmod_if_supported(fd, 0o600)
         os.close(fd)
         dst = sqlite3.connect(tmp_name)
         try:
@@ -382,7 +391,7 @@ def backup():
         raise
     secure_permissions()
     for old in sorted(BACKUP_DIR.glob("autoshorts-*.db"))[:-14]:
-        old.unlink()
+        old.unlink(missing_ok=True)
 
 
 def loads(s, default=None):
@@ -390,3 +399,8 @@ def loads(s, default=None):
         return json.loads(s) if s else (default if default is not None else {})
     except ValueError:
         return default if default is not None else {}
+
+
+def loads_dict(s) -> dict:
+    raw = loads(s, {})
+    return raw if isinstance(raw, dict) else {}

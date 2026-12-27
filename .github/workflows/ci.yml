@@ -11,8 +11,11 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -25,6 +28,11 @@ jobs:
       - name: Install dependencies
         run: python -m pip install --upgrade pip && pip install -r requirements.txt
 
+      - name: Syntax checks (shell and JS)
+        run: |
+          bash -n install.sh uninstall.sh
+          node --check app/static/app.js app/static/theme.js
+
       - name: Byte-compile Python modules
         run: python -m compileall -q app tests
 
@@ -33,8 +41,11 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Validate Compose config
         run: docker compose config >/dev/null
@@ -43,4 +54,4 @@ jobs:
         run: docker build -t autoshorts:ci .
 
       - name: Run tests inside Docker image
-        run: docker run --rm autoshorts:ci python -B -m unittest discover -v tests
+        run: docker run --rm --security-opt no-new-privileges:true --cap-drop ALL autoshorts:ci python -B -m unittest discover -v tests

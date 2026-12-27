@@ -52,11 +52,11 @@ flowchart LR
   - **Instagram Reels (`app/instagram.py`, `app/meta.py`):** Facebook Login OAuth import of linked professional Instagram accounts, resumable upload to `rupload.facebook.com`, container polling, `media_publish`, and `share_to_feed`.
   - **Facebook Reels (`app/facebook.py`, `app/meta.py`):** Resumable Page Reels uploads (`start`, `rupload`, `finish`, status polling), 90-second duration check, and optional country targeting (`feed_targeting`).
 - **Encrypted secrets at rest (`app/secrets.py`):**
-  - Encrypts all OAuth client secrets (`youtube_client_secret`, `tiktok_client_secret`, `meta_app_secret`) and account tokens (`access_token`, `refresh_token`) with Fernet (`AES-128-CBC` + `HMAC-SHA256`, stored with prefix `enc:v1:`).
-  - Uses `AUTOSHORTS_MASTER_KEY` (valid Fernet key or arbitrary passphrase derived via SHA-256) when set; otherwise auto-generates `data/.secret.key` with mode `0600`.
+  - Encrypts all OAuth client secrets (`youtube_client_secret`, `tiktok_client_secret`, `meta_app_secret`) and account tokens (`access_token`, `refresh_token`) with Fernet (`AES-128-CBC` + `HMAC-SHA256`).
+  - Uses `AUTOSHORTS_MASTER_KEY` when set (raw base64 Fernet key stored as `enc:v1:`, or arbitrary passphrase derived via PBKDF2-HMAC-SHA256 with 600,000 iterations stored as `enc:v2:`); otherwise auto-generates `data/.secret.key` with mode `0600` (`enc:v1:`). Legacy `enc:v1:` SHA-256 passphrase values remain decryptable for backward compatibility.
   - Transparently encrypts legacy plaintext rows on startup and fails clearly without exposing key material if decryption fails.
-  - Enforces mode `0700` on `data/` directories and `0600` on `autoshorts.db` (plus `-wal`/`-shm`), `.secret.key`, and all backup files.
-  - Redacts accidental secret/token patterns (`enc:v1:...`, `Bearer ...`, `access_token=...`, `client_secret=...`) from logs and HTTP error helpers.
+  - Enforces mode `0700` on `data/`, `data/videos/`, `data/backups/`, and `data/thumbs/` directories and `0600` on `autoshorts.db` (plus `-wal`/`-shm`), `.secret.key`, and all backup files.
+  - Redacts accidental secret/token patterns in linear time (`enc:v1:...`, `enc:v2:...` preserving prefix, `Authorization:` schemes such as `Bearer`/`OAuth`/`Basic`/`Token`/`Digest`/`AWS4-HMAC-SHA256`, standalone `Bearer ...`, quoted/unquoted/escaped/unclosed `access_token=...`/`client_secret=...` values, and `code=...`) from logs and HTTP error helpers.
 - **Resilient single-threaded queue worker (`app/worker.py`):**
   - Persists all state and upload resume URLs in SQLite WAL mode.
   - Retries transient errors with exponential backoff (1, 2, 4, 8... min, capped at 3 hours).
@@ -106,7 +106,7 @@ set -a && source .env && set +a
 
 Open `http://localhost:8790`.
 
-On Linux hosts with systemd, `./install.sh` sets up a user service (`autoshorts.service`) and `./uninstall.sh` removes it without deleting `data/`. Export any `AUTOSHORTS_HOST` / `AUTOSHORTS_PORT` / `AUTOSHORTS_MASTER_KEY` overrides from `.env` in your shell before running `./install.sh`.
+On Linux hosts with systemd, `./install.sh` sets up a user service (`autoshorts.service`) and `./uninstall.sh` removes it without deleting `data/`. The generated unit loads overrides from `.env` via `EnvironmentFile=-<dir>/.env`, and shell exports can also be passed when running `./install.sh`.
 
 ## Configuration
 
@@ -119,7 +119,8 @@ See [`.env.example`](.env.example) for all environment variables:
 | `AUTOSHORTS_PUBLIC_URL` | `http://localhost:8790` | Base URL for default OAuth callbacks and allowed `Host` header |
 | `AUTOSHORTS_ALLOWED_HOSTS` | empty | Optional comma-separated extra `Host` values for reverse proxies |
 | `AUTOSHORTS_DATA` | `./data` | Storage directory for `autoshorts.db`, `.secret.key`, uploaded videos, thumbnails, and backups |
-| `AUTOSHORTS_MASTER_KEY` | empty | Optional Fernet key or passphrase for secret encryption at rest; blank auto-generates `<data>/.secret.key` (`0600`) |
+| `AUTOSHORTS_MASTER_KEY` | empty | Optional Fernet key (`enc:v1:`) or passphrase derived via PBKDF2-HMAC-SHA256 600,000 iterations (`enc:v2:`); blank auto-generates `<data>/.secret.key` (`0600`) |
+| `AUTOSHORTS_MAX_UPLOAD_MB` | `1024` | Maximum video upload size in MB accepted by `POST /api/posts` |
 | `AUTOSHORTS_APP_LINK` | empty | Default URL substituted for `{link}` in series templates |
 | `AUTOSHORTS_GENERATOR_SCRIPT` | empty | Optional external script path invoked by the daily series scheduler |
 | `AUTOSHORTS_GENERATOR_PYTHON` | current Python | Optional interpreter path for the external generator |
@@ -172,16 +173,17 @@ tests/
 
 Verified locally on December 27, 2026:
 
-- **Frontend syntax check:** `node --check app/static/app.js` — passed
+- **Shell & frontend syntax checks:**
+  - `bash -n install.sh uninstall.sh` — passed
+  - `node --check app/static/app.js app/static/theme.js` — passed
 - **Python 3.12 clean virtualenv (`requirements.txt` including `cryptography==51.0.1`):**
-  - `python -m compileall -q app tests` — passed
-  - `python -B -m unittest discover -v tests` — `Ran 29 tests in 0.323s`, `OK (skipped=1)` (`test_thumbnail_moments_and_frame` skipped because `ffmpeg` is not installed on the host)
-  - Live server smoke test (`python -m app` with temp `AUTOSHORTS_DATA`): `GET /api/health` returned `200` (`ok: true`, `db_ok: true`, `worker_alive: true`, `ffmpeg_available: false`, `generator_configured: false`, `secrets_encrypted: true`, `secrets_key_source: "file"`), `GET /` and `GET /static/app.js` returned `200`, bad `Host` and missing CSRF header returned `403`, saving a secret via `POST /api/settings` kept `/api/state` masked and left zero plaintext in `autoshorts.db`/WAL, permissions verified (`data=0700`, `autoshorts.db=0600`, `.secret.key=0600`).
-- **Docker & Docker Compose:**
-  - `docker compose config` — passed
+  - `python -B -m compileall -q app tests` — passed
+  - `python -B -m unittest discover -v tests` — `Ran 92 tests in 2.644s`, `OK (skipped=1)` (`test_thumbnail_moments_and_frame` skipped because `ffmpeg` is not installed on the host)
+- **Docker & Docker Compose (hardened runtime: `--security-opt no-new-privileges:true --cap-drop ALL`):**
+  - `docker compose config -q` — passed
   - `docker build` — passed (`python:3.12-slim` with `ffmpeg` and `cryptography` wheel)
-  - `docker run --rm ... python -B -m unittest discover -v tests` — `Ran 29 tests in 0.502s`, `OK` (all 29 passed, including `ffmpeg` thumbnail extraction)
-  - Live container smoke test: Docker `HEALTHCHECK` reached `healthy`, `GET /api/health` returned `200` with `ffmpeg_available: true` and `secrets_encrypted: true`, bad `Host` and missing CSRF header returned `403`, API-saved secret masked in `/api/state` and absent from raw DB bytes, container permissions verified (`data=0700`, `db=0600`, `.secret.key=0600`).
+  - Hardened container unit tests (`python -B -m unittest discover -v tests`) — `Ran 92 tests in 2.900s`, `OK (skipped=2)` (`test_round2_install_sh_env_file_order` and `test_round4_install_sh_env_precedence_and_quotes` skipped because `install.sh` is not copied into the container image; `ffmpeg` thumbnail extraction passed)
+  - Live hardened container smoke test (named `/data` volume, passphrase `AUTOSHORTS_MASTER_KEY`): `GET /api/health` returned `200` (`ok: true`, `db_ok: true`, `worker_alive: true`, `ffmpeg_available: true`, `generator_configured: false`, `secrets_encrypted: true`, `secrets_key_source: "env"`), security headers & strict CSP verified, malformed IPv6 `Host: [invalid` returned `403`, valid `[::1]` returned `200`, `evil.example`, missing CSRF header, and `GET /api/backup` with `Sec-Fetch-Site: cross-site` returned `403`, `/` and `/static/app.js` returned `200`, secret stored as `enc:v2:` with zero plaintext in `autoshorts.db`/WAL, masked in `/api/state` and preserved on whitespace-padded masked submission, container permissions verified (`data=0700`, `videos=0700`, `backups=0700`, `db=0600`).
 - **Not verified here:** Live OAuth flows and real uploads against YouTube, TikTok, Instagram, or Facebook (no real credentials or accounts were used in testing).
 
 ## Known Limits

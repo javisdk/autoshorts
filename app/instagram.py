@@ -21,7 +21,7 @@ def upload(acc, post, target, progress):
         try:
             st = meta.get(f"/{resume['id']}", token, "estado subida Instagram", fields="video_status")
             offset = int(((st.get("video_status") or {}).get("uploading_phase") or {}).get("bytes_transferred") or 0)
-        except Exception:
+        except PermanentError:
             resume = {}
     if not resume.get("id"):
         resume = meta.post(f"/{ig}/media", token, "crear Reel de Instagram", media_type="REELS",
@@ -30,7 +30,13 @@ def upload(acc, post, target, progress):
         db.update("targets", target["id"], resume=json.dumps(resume))
         offset = 0
     uri = resume.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{meta.version()}/{resume['id']}"
-    meta.rupload(uri, token, post["video_path"], offset, progress, "subida Reel de Instagram")
+    safe_path = db.safe_child_path(db.VIDEOS_DIR, post["video_path"])
+    if not safe_path or not safe_path.is_file():
+        raise PermanentError("subida Reel de Instagram: archivo de vídeo no válido o inexistente")
+    if offset < safe_path.stat().st_size:
+        meta.rupload(uri, token, post["video_path"], offset, progress, "subida Reel de Instagram")
+    else:
+        progress(1.0)
     db.update("targets", target["id"], resume=None)
     return resume["id"]
 

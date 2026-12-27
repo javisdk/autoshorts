@@ -35,16 +35,27 @@ def auth_url(state):
 
 def parse_pasted_url(url):
     """Para cuando el redirect URI no es este localhost: el usuario pega la URL a la que llegó."""
-    qs = parse_qs(urlparse(url.strip()).query)
+    try:
+        qs = parse_qs(urlparse(url.strip()).query)
+    except ValueError:
+        return None, None
     return (qs.get("code") or [None])[0], (qs.get("state") or [None])[0]
 
 
 def _check(resp, what):
+    if 300 <= resp.status_code < 400:
+        raise RuntimeError(f"Redirección inesperada ({resp.status_code}) en {what}")
     try:
         body = resp.json()
     except ValueError:
         raise_for(resp, what)
         raise RuntimeError(f"{what}: respuesta no JSON")
+    if not isinstance(body, dict):
+        if resp.status_code >= 500:
+            raise RuntimeError(f"{what}: HTTP {resp.status_code}")
+        if resp.status_code >= 400:
+            raise PermanentError(f"{what}: HTTP {resp.status_code} {app_secrets.redact(resp.text[:300])}")
+        raise RuntimeError(f"{what}: respuesta JSON inesperada")
     err = body.get("error") or {}
     code = err.get("code", "ok") if isinstance(err, dict) else err
     if code in ("ok", "", None) and resp.status_code < 400:
@@ -67,10 +78,21 @@ def _token_request(data):
 
 def _save_tokens(acc_id, tok):
     now = time.time()
-    db.update("accounts", acc_id, access_token=tok["access_token"], refresh_token=tok["refresh_token"],
-              token_expires_at=now + tok.get("expires_in", 86400),
-              refresh_expires_at=now + tok.get("refresh_expires_in", 365 * 86400),
-              scopes=tok.get("scope", ""), status="ok", last_error=None)
+    expires_at = now + tok.get("expires_in", 86400)
+    refresh_expires_at = now + tok.get("refresh_expires_in", 365 * 86400)
+    fields = dict(
+        access_token=tok["access_token"],
+        refresh_token=tok["refresh_token"],
+        token_expires_at=expires_at,
+        refresh_expires_at=refresh_expires_at,
+        status="ok",
+        last_error=None,
+    )
+    scope = tok.get("scope")
+    if scope:
+        fields["scopes"] = scope
+    db.update("accounts", acc_id, **fields)
+    return expires_at, refresh_expires_at, scope
 
 
 def connect(code):
@@ -98,8 +120,13 @@ def refresh(acc):
     if not acc["refresh_token"] or (acc["refresh_expires_at"] and acc["refresh_expires_at"] < time.time()):
         raise AuthError("El permiso de TikTok caducó; reconecta la cuenta")
     tok = _token_request({"refresh_token": acc["refresh_token"], "grant_type": "refresh_token"})
-    _save_tokens(acc["id"], tok)
+    expires_at, refresh_expires_at, scope = _save_tokens(acc["id"], tok)
     acc["access_token"] = tok["access_token"]
+    acc["refresh_token"] = tok["refresh_token"]
+    acc["token_expires_at"] = expires_at
+    acc["refresh_expires_at"] = refresh_expires_at
+    if scope:
+        acc["scopes"] = scope
     return tok["access_token"]
 
 
@@ -125,7 +152,8 @@ def sync(acc):
     if "video.publish" in scopes:
         try:
             ci = creator_info(token)
-            stats["Duración máx."] = f"{ci.get('max_video_post_duration_sec')} s"
+            if ci.get("max_video_post_duration_sec") is not None:
+                stats["Duración máx."] = f"{ci['max_video_post_duration_sec']} s"
         except Exception:
             pass
     db.update("accounts", acc["id"], name=u.get("display_name"), nickname=u.get("username"),
@@ -149,7 +177,10 @@ def upload(acc, post, target, progress):
     """Inicia la publicación y sube el archivo. Devuelve publish_id; el estado final se consulta con status()."""
     opts = db.loads(post["options"])
     token = access_token(acc)
-    path, size = post["video_path"], os.path.getsize(post["video_path"])
+    safe_path = db.safe_child_path(db.VIDEOS_DIR, post["video_path"])
+    if not safe_path or not safe_path.is_file():
+        raise PermanentError("El archivo de vídeo no existe o está fuera del directorio permitido")
+    path, size = str(safe_path), safe_path.stat().st_size
     chunk, count = chunk_plan(size)
     source = {"source": "FILE_UPLOAD", "video_size": size, "chunk_size": chunk, "total_chunk_count": count}
 
@@ -161,14 +192,23 @@ def upload(acc, post, target, progress):
         privacy = opts.get("tt_privacy", "PUBLIC_TO_EVERYONE")
         allowed = ci.get("privacy_level_options") or []
         if allowed and privacy not in allowed:
-            raise PermanentError(f"Privacidad {privacy} no permitida para esta cuenta (opciones: {allowed})")
+            if db.setting("tiktok_private_fallback") == "1" and "SELF_ONLY" in allowed and privacy != "SELF_ONLY":
+                db.log("warn", f"Privacidad {privacy} no permitida para esta cuenta de TikTok; se usa SELF_ONLY",
+                       post["id"], acc["id"])
+                privacy = "SELF_ONLY"
+            else:
+                raise PermanentError(f"Privacidad {privacy} no permitida para esta cuenta (opciones: {allowed})")
         if post["duration"] and ci.get("max_video_post_duration_sec") and post["duration"] > ci["max_video_post_duration_sec"]:
             raise PermanentError(f"Vídeo demasiado largo para esta cuenta (máx. {ci['max_video_post_duration_sec']} s)")
+        try:
+            cover_ms = int(opts.get("tt_cover_ms", 1000))
+        except (TypeError, ValueError):
+            cover_ms = 1000
         info = {"title": caption[:2200], "privacy_level": privacy,
                 "disable_comment": bool(opts.get("tt_no_comment")) or bool(ci.get("comment_disabled")),
                 "disable_duet": bool(opts.get("tt_no_duet")) or bool(ci.get("duet_disabled")),
                 "disable_stitch": bool(opts.get("tt_no_stitch")) or bool(ci.get("stitch_disabled")),
-                "video_cover_timestamp_ms": int(opts.get("tt_cover_ms", 1000))}
+                "video_cover_timestamp_ms": cover_ms}
         if opts.get("tt_ai"):
             info["is_aigc"] = True
         try:
@@ -185,8 +225,26 @@ def upload(acc, post, target, progress):
                 raise
 
     upload_url = data["upload_url"]
-    if urlparse(upload_url).scheme != "https":
-        raise PermanentError("TikTok devolvió una URL de subida no HTTPS")
+    if (
+        not isinstance(upload_url, str)
+        or not upload_url
+        or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in upload_url)
+    ):
+        raise PermanentError("TikTok devolvió una URL de subida no válida")
+    try:
+        parsed_upload = urlparse(upload_url)
+        upload_port = parsed_upload.port
+    except ValueError as exc:
+        raise PermanentError("TikTok devolvió una URL de subida no válida") from exc
+    upload_host = (parsed_upload.hostname or "").lower()
+    if (
+        parsed_upload.scheme != "https"
+        or not upload_host
+        or upload_port not in (None, 443)
+        or parsed_upload.username is not None
+        or parsed_upload.password is not None
+    ):
+        raise PermanentError("TikTok devolvió una URL de subida no segura")
     s = session()
     with open(path, "rb") as f:
         for i in range(count):
@@ -194,7 +252,7 @@ def upload(acc, post, target, progress):
             end = size - 1 if i == count - 1 else start + chunk - 1
             f.seek(start)
             body = f.read(end - start + 1)
-            r = s.put(upload_url, data=body, timeout=TIMEOUT, headers={
+            r = s.put(upload_url, data=body, timeout=TIMEOUT, allow_redirects=False, headers={
                 "Content-Type": _mime(path), "Content-Length": str(len(body)),
                 "Content-Range": f"bytes {start}-{end}/{size}"})
             raise_for(r, f"subida TikTok trozo {i + 1}/{count}")

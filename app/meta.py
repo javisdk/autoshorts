@@ -3,7 +3,6 @@ Un solo inicio de sesión trae todas las páginas de Facebook que gestionas y la
 profesionales vinculadas a ellas. Se guarda el token de página, que no caduca si sale de un token
 de usuario de larga duración, así que no hay que reconectar cada 60 días."""
 import json
-import os
 import re
 import time
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -44,12 +43,17 @@ def auth_url(state):
 
 
 def parse_pasted_url(url):
-    qs = parse_qs(urlparse(url.strip()).query)
+    try:
+        qs = parse_qs(urlparse(url.strip()).query)
+    except ValueError:
+        return None, None
     return (qs.get("code") or [None])[0], (qs.get("state") or [None])[0]
 
 
 def check(resp, what):
     """Convierte los errores de Graph API en AuthError / PermanentError / reintentable."""
+    if 300 <= resp.status_code < 400:
+        raise RuntimeError(f"Redirección inesperada ({resp.status_code}) en {what}")
     try:
         body = resp.json()
     except ValueError:
@@ -72,38 +76,55 @@ def check(resp, what):
 
 
 def get(path, token, what, **params):
-    r = session().get(graph(path), params={**params, "access_token": token}, timeout=TIMEOUT)
+    r = session().get(graph(path), params=params, headers={"Authorization": f"Bearer {token}"}, timeout=TIMEOUT)
     return check(r, what)
 
 
 def post(path, token, what, **data):
-    r = session().post(graph(path), data={**data, "access_token": token}, timeout=TIMEOUT)
+    r = session().post(graph(path), data=data, headers={"Authorization": f"Bearer {token}"}, timeout=TIMEOUT)
     return check(r, what)
 
 
 def rupload(url, token, path, offset, progress, what):
     """Sube el archivo a rupload.facebook.com desde `offset` (Reels de Facebook e Instagram)."""
-    if urlparse(url).scheme != "https":
+    if not isinstance(url, str) or not url or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in url):
+        raise PermanentError(f"{what}: URL de subida no válida")
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise PermanentError(f"{what}: URL de subida no válida") from exc
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme != "https"
+        or host != "rupload.facebook.com"
+        or port not in (None, 443)
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
         raise PermanentError(f"{what}: URL de subida insegura")
-    size = os.path.getsize(path)
+    safe_path = db.safe_child_path(db.VIDEOS_DIR, path)
+    if not safe_path or not safe_path.is_file():
+        raise PermanentError(f"{what}: archivo de vídeo no válido o inexistente")
+    size = safe_path.stat().st_size
 
     def body():
-        with open(path, "rb") as f:
+        with open(safe_path, "rb") as f:
             f.seek(offset)
             sent = offset
             while chunk := f.read(4 * 1024 * 1024):
                 sent += len(chunk)
                 progress(sent / size)
                 yield chunk
-    r = session().post(url, data=body(), timeout=(15, 600), headers={
+    r = session().post(url, data=body(), timeout=(15, 600), allow_redirects=False, headers={
         "Authorization": f"OAuth {token}", "offset": str(offset), "file_size": str(size),
         "Content-Type": "application/octet-stream"})
     return check(r, what)
 
 
 def _token(params, what):
-    params |= {"client_id": db.setting("meta_app_id"), "client_secret": db.setting("meta_app_secret")}
-    r = session().get(graph("/oauth/access_token"), params=params, timeout=TIMEOUT)
+    data = {**params, "client_id": db.setting("meta_app_id"), "client_secret": db.setting("meta_app_secret")}
+    r = session().post(graph("/oauth/access_token"), data=data, timeout=TIMEOUT)
     return check(r, what)
 
 
@@ -132,7 +153,7 @@ def _upsert(platform, external_id, token, profile, extra):
                   scopes=SCOPES, **profile)
     existing = db.one("SELECT id, extra FROM accounts WHERE platform=? AND external_id=?", (platform, external_id))
     if existing:
-        db.update("accounts", existing["id"], extra=json.dumps(db.loads(existing["extra"]) | extra), **fields)
+        db.update("accounts", existing["id"], extra=json.dumps(db.loads_dict(existing["extra"]) | extra), **fields)
         return existing["id"]
     acc_id = db.x("INSERT INTO accounts(platform, external_id, created_at, updated_at, extra) VALUES(?,?,?,?,?)",
                   (platform, external_id, now, now, json.dumps(extra)))

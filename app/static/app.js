@@ -22,6 +22,7 @@ let S = null;      // último /api/state
 let CAT = null;    // países, idiomas y textos por defecto
 let files = [];
 let fileUrls = []; // object URLs activos para liberar memoria
+let uploading = false;
 let POSTS = {};
 let stateBusy = false;
 
@@ -86,9 +87,12 @@ function zoned(y, m, d, h, mi, tz) { const guess = Date.UTC(y, m, d, h, mi); ret
 function projectSeries(series, fromTs, toTs, takenBySeries) {
   const out = []; const [h, mi] = (series.publish_time || "09:00").split(":").map(Number);
   const days = new Set((series.weekdays || "").split(",").filter(Boolean).map(Number));
-  for (let t = fromTs - 86400; t < toTs + 86400; t += 86400) {
-    const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: series.timezone, year: "numeric", month: "numeric", day: "numeric", weekday: "short" })
-      .formatToParts(new Date(t * 1000)).map((x) => [x.type, x.value]));
+  const fmtParts = new Intl.DateTimeFormat("en-US", { timeZone: series.timezone, year: "numeric", month: "numeric", day: "numeric", weekday: "short" });
+  const startDay = new Date(fromTs * 1000);
+  const endMs = (toTs + 86400) * 1000;
+  const cursor = new Date(Date.UTC(startDay.getUTCFullYear(), startDay.getUTCMonth(), startDay.getUTCDate() - 1, 12));
+  for (; cursor.getTime() <= endMs; cursor.setUTCDate(cursor.getUTCDate() + 1)) {
+    const parts = Object.fromEntries(fmtParts.formatToParts(cursor).map((x) => [x.type, x.value]));
     const wd = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].indexOf(parts.weekday);
     const ts = zoned(+parts.year, +parts.month - 1, +parts.day, h, mi, series.timezone);
     if (!days.has(wd) || ts < Math.max(fromTs, Date.now() / 1000) || ts > toTs) continue;
@@ -311,7 +315,7 @@ function openNewSeries() {
   $("#nf-country").onchange = () => { $("#nf-language").value = ""; upd(); };
   $("#nf-language").onchange = () => ($("#nf-ready").innerHTML = readyHtml());
   $("#nf-copy").innerHTML = `<option value="">Textos por defecto</option>` + S.series.map((s) => `<option value="${s.id}">Copiar de ${esc(s.name)}</option>`).join("");
-  upd(); d.showModal();
+  upd(); d.returnValue = ""; d.showModal();
   d.onclose = async () => {
     if (d.returnValue !== "ok") return;
     const f = $("#new-form").elements;
@@ -389,13 +393,16 @@ async function openSeries(id) {
     ? `<option value="">— predeterminada del generador —</option>` + REFS.voices.map((v) => `<option value="${esc(v)}">${esc(v.split("/").pop())}</option>`).join("")
     : `<option value="">Sin archivos WAV en AUTOSHORTS_VOICE_DIR</option>`;
   $$("[data-c]").forEach((el) => { el.value = SE.content[el.dataset.c] ?? ""; });
-  if (!$("#se-voice").value && REFS.default_voice) $("#se-voice").value = REFS.default_voice;
+  if (SE.content.voice_reference && $("#se-voice").value !== SE.content.voice_reference && REFS.default_voice) {
+    $("#se-voice").value = REFS.default_voice;
+  }
   $("#se-transcript").placeholder = REFS.default_transcript || "";
   updateCounters(); syncMode(); setDirty(false); markTabs(); renderPhone();
   sheet = await api(`/api/series/${id}/sheet`).catch(() => ({}));
+  phPreview = false;
   renderPhone();
 }
-let sheet = {}, phMode = "script";
+let sheet = {}, phMode = "script", phPreview = false;
 function setSeriesStatus() {
   const st = SE.running || SE.status === "running" ? "running" : SE.enabled ? SE.status : "paused";
   $("#se-status").className = "badge " + esc(st); $("#se-status").textContent = SST[st] || st;
@@ -419,16 +426,21 @@ function accOption(a, checked) {
     ${avatar(a, true)}<span class="grow ellipsis">${esc(a.name || a.external_id)}<span class="sub">${esc(PLAT[a.platform])}${a.language ? " · " + esc(lname(a.language)) : ""}${a.status === "reauth" ? " · reconectar" : off ? " · pausada" : ""}</span></span>
     <span class="tick">${ic("check")}</span></label>`;
 }
-function renderSeriesAccounts() {
-  const sel = new Set(SE.account_ids);
-  $("#se-accounts").innerHTML = S.accounts.length ? accountGroups(S.accounts, SE.country).map(([c, list]) => `<div class="acc-group">
-      <h4><span class="flag">${flag(c)}</span>${esc(cname(c))}${c && c !== SE.country ? ` <span class="faint">· otro país</span>` : ""}</h4>
+function renderSeriesAccounts(preserve = false) {
+  const existing = $$("#se-accounts input");
+  const sel = preserve && existing.length
+    ? new Set(existing.filter((i) => i.checked).map((i) => +i.value))
+    : new Set(SE.account_ids);
+  const activeCountry = preserve ? ($("#se-country")?.value || SE.country) : SE.country;
+  $("#se-accounts").innerHTML = S.accounts.length ? accountGroups(S.accounts, activeCountry).map(([c, list]) => `<div class="acc-group">
+      <h4><span class="flag">${flag(c)}</span>${esc(cname(c))}${c && c !== activeCountry ? ` <span class="faint">· otro país</span>` : ""}</h4>
       <div class="acc-grid">${list.map((a) => accOption(a, sel.has(a.id))).join("")}</div></div>`).join("")
     : `<div class="empty"><b>No hay cuentas conectadas</b><a class="btn primary sm" href="#cuentas">Conectar cuentas</a></div>`;
 }
 function seriesPlatforms() { return new Set($$("#se-accounts input:checked").map((i) => accById(+i.value)?.platform)); }
 function renderSeriesPlatformOpts() {
-  const plats = seriesPlatforms(), o = SE.options;
+  const edited = Object.fromEntries($$("#se-platform-opts [data-o]").map((el) => [el.dataset.o, el.type === "checkbox" ? el.checked : el.value]));
+  const plats = seriesPlatforms(), o = { ...SE.options, ...edited };
   const blocks = [];
   if (plats.has("youtube")) blocks.push(`<div class="plat-text"><div class="row">${pf("youtube")}YouTube</div><div class="field-row">
     <label>Visibilidad<select data-o="yt_privacy"><option value="public">Pública</option><option value="unlisted">Oculta</option><option value="private">Privada</option></select></label>
@@ -438,7 +450,7 @@ function renderSeriesPlatformOpts() {
     <div class="opts-row"><label class="check"><input type="checkbox" data-o="yt_synthetic"> Avisar de contenido alterado o sintético</label><label class="check"><input type="checkbox" data-o="yt_kids"> Contenido para niños</label></div></div>`);
   if (plats.has("tiktok")) blocks.push(`<div class="plat-text"><div class="row">${pf("tiktok")}TikTok</div><div class="field-row">
     <label>Modo<select data-o="tt_mode"><option value="direct">Publicar directamente</option><option value="inbox">Borrador en la app</option></select></label>
-    <label>Quién puede verlo<select data-o="tt_privacy"><option value="PUBLIC_TO_EVERYONE">Todos</option><option value="FOLLOWER_OF_CREATOR">Seguidores</option><option value="SELF_ONLY">Solo yo</option></select></label></div>
+    <label>Quién puede verlo<select data-o="tt_privacy"><option value="PUBLIC_TO_EVERYONE">Todos</option><option value="MUTUAL_FOLLOW_FRIENDS">Amigos</option><option value="FOLLOWER_OF_CREATOR">Seguidores</option><option value="SELF_ONLY">Solo yo</option></select></label></div>
     <label class="check"><input type="checkbox" data-o="tt_ai"> Marcar como hecho con IA</label></div>`);
   if (plats.has("instagram")) blocks.push(`<div class="plat-text"><div class="row">${pf("instagram")}Instagram</div>
     <label class="check"><input type="checkbox" data-o="ig_share_to_feed"> Mostrar también en el feed del perfil</label></div>`);
@@ -477,11 +489,15 @@ function syncMode() {
 }
 function updateTimeHint() {
   const [h, m] = ($("#se-time").value || "09:00").split(":").map(Number), tz = $("#se-tz").value;
+  if (!Number.isFinite(h) || !Number.isFinite(m) || !tz) return;
   const n = new Date(), ts = zoned(n.getFullYear(), n.getMonth(), n.getDate(), h, m, tz);
+  if (!Number.isFinite(ts)) return;
   const local = Intl.DateTimeFormat().resolvedOptions().timeZone, mine = tz !== local ? ` (${esc(local)})` : "";
   if (($('input[name="se-mode"]:checked')?.value || "same_day") === "eve") {
     const [ph, pm] = ($("#se-prep-time").value || "21:00").split(":").map(Number);
+    if (!Number.isFinite(ph) || !Number.isFinite(pm)) return;
     const gen = zoned(n.getFullYear(), n.getMonth(), n.getDate(), ph, pm, tz);
+    if (!Number.isFinite(gen)) return;
     $("#se-time-hint").innerHTML = `La víspera a las <b>${hm(gen)}</b> prepara el vídeo del día siguiente y lo publica a las <b>${hm(ts)}</b>${mine}. Si el equipo estaba apagado, se recupera al arrancar.`;
   } else {
     const prep = +$("#se-prepare").value || 30;
@@ -501,7 +517,8 @@ function renderPhone() {
   $$("video, .ph-script, .ph-overlay", screen).forEach((x) => x.remove());
   if (phMode === "video") {
     if (sheet.date) {
-      screen.insertAdjacentHTML("beforeend", `<video src="/api/series/${SE.id}/video?t=${Date.now()}" controls playsinline></video>`);
+      const vq = phPreview ? `preview=1&t=${Date.now()}` : `t=${Date.now()}`;
+      screen.insertAdjacentHTML("beforeend", `<video src="/api/series/${SE.id}/video?${vq}" controls playsinline></video>`);
       $("#ph-note").textContent = `Último vídeo generado: ${sheet.date}`;
     } else {
       screen.insertAdjacentHTML("beforeend", `<div class="ph-script"><span class="on">Aún no hay vídeo.</span><span style="font-size:13px;font-weight:450">Configura AUTOSHORTS_GENERATOR_SCRIPT y pulsa «Generar vista previa».</span></div>`);
@@ -535,10 +552,10 @@ $("#v-serie").addEventListener("input", (e) => {
   if (e.target.id === "se-enabled") return;
   setDirty(true); updateCounters(); markTabs();
   if (["se-time", "se-tz", "se-prepare", "se-prep-time"].includes(e.target.id) || e.target.name === "se-mode" || e.target.closest("#se-days")) syncMode();
-  if (e.target.matches("[data-c]")) renderPhone();
+  if (e.target.matches("[data-c]") && phMode !== "video") renderPhone();
 });
 $("#v-serie").addEventListener("change", (e) => {
-  if (e.target.id === "se-country") { fillLanguageSelect($("#se-language"), e.target.value, ""); $("#se-tz").value = country(e.target.value)?.timezone || $("#se-tz").value; updateTimeHint(); renderSeriesAccounts(); }
+  if (e.target.id === "se-country") { fillLanguageSelect($("#se-language"), e.target.value, ""); $("#se-tz").value = country(e.target.value)?.timezone || $("#se-tz").value; updateTimeHint(); renderSeriesAccounts(true); }
   if (["se-country", "se-language"].includes(e.target.id)) $("#se-ready").innerHTML = readyHtml();
   if (e.target.closest("#se-accounts")) renderSeriesPlatformOpts();
   if (e.target.id !== "se-enabled") { setDirty(true); markTabs(); }
@@ -584,13 +601,18 @@ $("#se-test-btn").onclick = async () => {
     toast("Generando prueba privada…"); waitPreview(SE.id);
   } catch (e) { fail(e); }
 };
-async function waitPreview(id) {
+async function waitPreview(id, errs = 0) {
   const s = await api(`/api/series/${id}`).catch(() => null);
-  if (!s || current()[0] !== "serie" || SE?.id !== id) return;
-  if (s.status === "running") { setTimeout(() => waitPreview(id), 5000); return; }
+  if (current()[0] !== "serie" || SE?.id !== id) return;
+  if (!s) {
+    if (errs < 3) setTimeout(() => waitPreview(id, errs + 1), 5000);
+    return;
+  }
+  if (s.status === "running") { setTimeout(() => waitPreview(id, 0), 5000); return; }
   SE.status = s.status; SE.message = s.message; setSeriesStatus();
   sheet = await api(`/api/series/${id}/sheet`).catch(() => ({}));
-  if (s.status === "preview") { phMode = "video"; toast("Vista previa lista"); }
+  if (s.status === "preview") { phMode = "video"; phPreview = true; toast("Vista previa lista"); }
+  else { phPreview = false; }
   renderPhone();
 }
 window.addEventListener("beforeunload", (e) => { if (seDirty && current()[0] === "serie") e.preventDefault(); });
@@ -641,7 +663,7 @@ function updateFlow() {
     <div class="row"><span class="muted">Cuentas</span><b>${accs.length || "—"}</b></div>
     <div class="row"><span class="muted">Envíos en total</span><b>${files.length * accs.length || "—"}</b></div>
     <div class="row"><span class="muted">Cuándo</span><b>${esc(whenTxt)}</b></div>`;
-  $("#send").disabled = !files.length || !accs.length;
+  $("#send").disabled = uploading || !files.length || !accs.length;
   $("#send").lastChild.textContent = files.length > 1 ? `Publicar ${files.length} vídeos` : "Publicar";
   $("#send-hint").textContent = !files.length ? "Añade al menos un vídeo" : !accs.length ? "Elige al menos una cuenta" : "";
 }
@@ -649,22 +671,36 @@ function revokeFileUrls() {
   fileUrls.forEach((u) => { try { URL.revokeObjectURL(u); } catch {} });
   fileUrls = [];
 }
-function setFiles(list) {
+function setFiles(list, preserved = null) {
+  if (uploading) return;
   revokeFileUrls();
   files = [...list].filter((f) => f.type.startsWith("video/") || /\.(mp4|mov|webm|m4v)$/i.test(f.name));
   if (list.length && !files.length) toast("Ningún archivo compatible. Usa MP4, MOV, WebM o M4V.", 4500, true);
+  const showPerTitle = files.length > 1 || (preserved && preserved.some((p) => p?.title));
   $("#filelist").innerHTML = files.map((f, i) => {
     const u = URL.createObjectURL(f);
     fileUrls.push(u);
     return `<div class="file"><video src="${u}" muted preload="metadata"></video>
       <div class="grow"><div class="f-name ellipsis">${esc(f.name)}</div><div class="faint small">${(f.size / 1e6).toFixed(1)} MB</div>
-      ${files.length > 1 ? `<input data-ftitle="${i}" placeholder="Título propio (vacío = título general o nombre)">` : ""}
-      <div class="small" data-fprog="${i}"></div></div><button class="icon ghost" data-rmfile="${i}" title="Quitar">${ic("trash")}</button></div>`;
+      ${showPerTitle ? `<input data-ftitle="${i}" value="${esc(preserved?.[i]?.title || "")}" placeholder="Título propio (vacío = título general o nombre)">` : ""}
+      <div class="small" data-fprog="${i}">${preserved?.[i]?.error ? `<span style="color:var(--err)">✕ <span class="err-msg">${esc(preserved[i].error)}</span></span>` : ""}</div></div><button class="icon ghost" data-rmfile="${i}" title="Quitar">${ic("trash")}</button></div>`;
   }).join("");
   if (files.length > 1 && $("input[name=when]:checked").value === "now") { $("input[name=when][value=slot]").checked = true; onWhen(); }
   updateFlow();
 }
-$("#filelist").addEventListener("click", (e) => { const i = e.target.closest("[data-rmfile]")?.dataset.rmfile; if (i === undefined) return; files.splice(+i, 1); setFiles(files); });
+$("#filelist").addEventListener("click", (e) => {
+  if (uploading) return;
+  const i = e.target.closest("[data-rmfile]")?.dataset.rmfile;
+  if (i === undefined) return;
+  const idx = +i;
+  const snap = files.map((_, j) => ({
+    title: $(`[data-ftitle="${j}"]`)?.value || "",
+    error: $(`[data-fprog="${j}"] .err-msg`)?.textContent || "",
+  }));
+  files.splice(idx, 1);
+  snap.splice(idx, 1);
+  setFiles(files, snap);
+});
 bindDrop($("#drop"), setFiles);
 $("#files").addEventListener("change", (e) => setFiles(e.target.files));
 function onWhen() { $("#at").hidden = $("input[name=when]:checked").value !== "at"; updateFlow(); }
@@ -692,28 +728,46 @@ $("#send").onclick = async () => {
   if (when === "at" && !(at > Date.now() / 1000)) return toast("Elige una fecha y hora futuras", 4000, true);
   const opts = readOptions(); store.set("opts", opts); store.set("accSel", ids);
   const batch = files.slice();
+  uploading = true;
   $("#send").disabled = true;
   $("#send").lastChild.textContent = "Subiendo…";
+  $("#files").disabled = true;
+  $$("[data-rmfile]").forEach((b) => (b.disabled = true));
   let ok = 0;
-  for (const [i, f] of batch.entries()) {
-    const fd = new FormData();
-    const perTitle = $(`[data-ftitle="${i}"]`)?.value.trim();
-    fd.append("file", f);
-    fd.append("title", perTitle || $("#title").value.trim() || f.name.replace(/\.[^.]+$/, ""));
-    for (const k of ["description", "tags", "tiktok_caption", "instagram_caption", "facebook_caption"]) fd.append(k, $("#" + k).value);
-    fd.append("account_ids", ids.join(","));
-    fd.append("schedule_mode", when); fd.append("scheduled_at", at); fd.append("options", JSON.stringify(opts));
-    const prog = $(`[data-fprog="${i}"]`);
-    try {
-      const r = await uploadOne(fd, (p) => { if (prog) prog.innerHTML = `<span class="bar" style="margin-top:6px"><i style="width:${Math.round(p * 100)}%"></i></span>`; });
-      if (prog) prog.innerHTML = `<span style="color:var(--ok)">✓ En cola para ${esc(fmt(r.scheduled_at))}</span>` + (r.warnings?.length ? `<div style="color:var(--warn)">⚠ ${esc(r.warnings.join(" · "))}</div>` : "");
-      ok++;
-    } catch (e) { if (prog) prog.innerHTML = `<span style="color:var(--err)">✕ ${esc(e.message)}</span>`; }
+  const failed = [];
+  try {
+    for (const [i, f] of batch.entries()) {
+      const fd = new FormData();
+      const perTitle = $(`[data-ftitle="${i}"]`)?.value.trim() || "";
+      fd.append("file", f);
+      fd.append("title", perTitle || $("#title").value.trim() || f.name.replace(/\.[^.]+$/, ""));
+      for (const k of ["description", "tags", "tiktok_caption", "instagram_caption", "facebook_caption"]) fd.append(k, $("#" + k).value);
+      fd.append("account_ids", ids.join(","));
+      fd.append("schedule_mode", when); fd.append("scheduled_at", at); fd.append("options", JSON.stringify(opts));
+      const prog = $(`[data-fprog="${i}"]`);
+      try {
+        const r = await uploadOne(fd, (p) => { if (prog) prog.innerHTML = `<span class="bar" style="margin-top:6px"><i style="width:${Math.round(p * 100)}%"></i></span>`; });
+        if (prog) prog.innerHTML = `<span style="color:var(--ok)">✓ En cola para ${esc(fmt(r.scheduled_at))}</span>` + (r.warnings?.length ? `<div style="color:var(--warn)">⚠ ${esc(r.warnings.join(" · "))}</div>` : "");
+        ok++;
+      } catch (e) {
+        failed.push({ file: f, title: perTitle, error: e.message });
+        if (prog) prog.innerHTML = `<span style="color:var(--err)">✕ <span class="err-msg">${esc(e.message)}</span></span>`;
+      }
+    }
+  } finally {
+    uploading = false;
+    $("#files").disabled = false;
+    $$("[data-rmfile]").forEach((b) => (b.disabled = false));
+  }
+  if (ok > 0 && failed.length > 0) {
+    setFiles(failed.map((x) => x.file), failed);
+    toast(`${ok} vídeo(s) en cola; ${failed.length} falló/fallaron y siguen listos para reintentar.`, 6000, true);
   }
   updateFlow();
   if (ok === batch.length && batch.length > 0) {
     toast(ok > 1 ? `${ok} vídeos en cola` : "Vídeo en cola");
     setTimeout(() => {
+      if (uploading) return;
       if (files.length === batch.length && files.every((x, i) => x === batch[i])) {
         files = []; $("#files").value = ""; $("#title").value = "";
         ["tiktok_caption", "instagram_caption", "facebook_caption"].forEach((k) => ($("#" + k).value = ""));
@@ -856,21 +910,31 @@ function openEdit(p) {
   for (const k of keys) f.elements[k].value = p[k] || "";
   f.elements.when.value = toLocalInput(p.scheduled_at);
   const dur = p.duration || 0, currentThumb = String(p.options?.thumb_at ?? "end");
-  const moments = p.video_exists ? [["start", "Inicio"], ...[.2, .4, .6, .8].map((k) => [(dur * k).toFixed(2), `${Math.round(dur * k)} s`]), ["end", "Final"]] : [];
-  let chosen = moments.some(([v]) => v === currentThumb) ? currentThumb : "end";
+  const moments = p.video_exists ? [["start", "Inicio"], ...(dur > 0 ? [.2, .4, .6, .8].map((k) => [(dur * k).toFixed(2), `${Math.round(dur * k)} s`]) : []), ["end", "Final"]] : [];
+  let chosen = currentThumb;
   $("#thumb-strip").innerHTML = moments.length ? moments.map(([v, l]) => `<button type="button" data-thumb="${esc(v)}" class="${v === chosen ? "on" : ""}">
       <img src="/api/posts/${p.id}/frame?at=${encodeURIComponent(v)}&w=360" alt="Fotograma ${esc(l)}"><span>${esc(l)}</span></button>`).join("")
     : `<p class="muted small">El vídeo local ya no existe: no se puede elegir otra miniatura.</p>`;
   $("#thumb-strip").onclick = (e) => { const b = e.target.closest("[data-thumb]"); if (!b) return; chosen = b.dataset.thumb;
     $$("#thumb-strip button").forEach((x) => x.classList.toggle("on", x === b)); };
+  f.onsubmit = (e) => {
+    if (e.submitter?.value === "cancel") return;
+    const ts = new Date(f.elements.when.value).getTime() / 1000;
+    if (!f.elements.when.value || !Number.isFinite(ts) || ts <= 0) {
+      e.preventDefault();
+      toast("Elige una fecha y hora válidas", 4000, true);
+    }
+  };
+  $("#edit").returnValue = "";
   $("#edit").showModal();
   $("#edit").onclose = async () => {
     if ($("#edit").returnValue !== "ok") return;
     const b = Object.fromEntries(keys.map((k) => [k, f.elements[k].value]));
     b.scheduled_at = new Date(f.elements.when.value).getTime() / 1000;
+    const textChanged = b.title !== (p.title || "") || b.description !== (p.description || "");
     try {
       await api(`/api/posts/${p.id}`, { method: "PATCH", json: b });
-      const live = p.targets.filter((t) => t.status === "done" && t.platform === "youtube" && t.remote_id);
+      const live = textChanged ? p.targets.filter((t) => t.status === "done" && t.platform === "youtube" && t.remote_id) : [];
       for (const t of live) await api(`/api/targets/${t.id}/remote`, { method: "POST", json: { sync_text: true } }).catch(fail);
       const retry = p.targets.some((t) => (t.error || "").startsWith("Miniatura no aplicada"));
       if (moments.length && (chosen !== currentThumb || retry)) await api(`/api/posts/${p.id}/thumbnail`, { method: "POST", json: { at: chosen } }).catch(fail);
@@ -987,7 +1051,7 @@ window.openConnect = openConnect;
 $("#connect-btn").onclick = openConnect;
 document.addEventListener("click", (e) => {
   const closeBtn = e.target.closest("[data-close-dialog]");
-  if (closeBtn) { closeBtn.closest("dialog")?.close(); return; }
+  if (closeBtn) { closeBtn.closest("dialog")?.close(""); return; }
   if (e.target.closest("[data-open-connect]")) openConnect();
 });
 $("#connect-opts").addEventListener("click", (e) => { if (e.target.closest("a")?.getAttribute("href")?.startsWith("#")) $("#connect").close(); });
@@ -1102,7 +1166,9 @@ $("#theme-btn").onclick = () => {
 
 // ---------- atajos ----------
 document.addEventListener("keydown", (e) => {
-  if (e.target.matches("input, textarea, select") || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.target.matches("input, textarea, select") || e.target.isContentEditable
+      || e.target.closest("dialog") || document.querySelector("dialog[open]")
+      || e.metaKey || e.ctrlKey || e.altKey) return;
   const go = { n: "#publicar", p: "#panel", a: "#auto", c: "#cuentas", g: "#programacion" }[e.key];
   if (go) { location.hash = go; e.preventDefault(); }
 });

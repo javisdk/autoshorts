@@ -11,24 +11,175 @@ import base64
 import hashlib
 import os
 import re
+import threading
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
 
 ENC_PREFIX = "enc:v1:"
+ENC_V2_PREFIX = "enc:v2:"
+# Static domain-separated salt for passphrase-derived enc:v2: Fernet keys (kept fixed for compatibility).
+_PBKDF2_SALT = b"autoshorts:fernet:v2"
+_PBKDF2_ITERATIONS = 600_000
+_v2_key_cache: dict[bytes, bytes] = {}
+_v2_key_lock = threading.Lock()
 KEY_FILENAME = ".secret.key"
 SECRET_SETTING_KEYS = ("youtube_client_secret", "tiktok_client_secret", "meta_app_secret")
 SECRET_ACCOUNT_FIELDS = ("access_token", "refresh_token")
 
-_REDACT_PATTERNS = (
-    re.compile(r"enc:v1:[A-Za-z0-9_\-=]+"),
-    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-~+/=%]+"),
-    re.compile(r"(?i)(authorization(?:\\?[\"'])?\s*(?:[:=]|%3D)\s*(?:\\?[\"'])?(?:bearer|oauth)\s+)[A-Za-z0-9._\-~+/=%]+"),
-    re.compile(
-        r"(?i)((?:access_token|refresh_token|fb_exchange_token|client_secret|app_secret|id_token|authorization)"
-        r"(?:\\?[\"'])?\s*(?:[:=]|%3D)\s*(?:\\?[\"'])?)[^\"'&\s,}\\]+",
-    ),
+_SECRET_KEY_NAMES = (
+    r"(?:access_token|refresh_token|fb_exchange_token|client_secret|app_secret|id_token|"
+    r"autoshorts_master_key)"
 )
+_REDACT_TOKEN_RE = re.compile(
+    r"(?i)"
+    r"(?P<enc>enc:v[12]:)[A-Za-z0-9_\-=]+"
+    r"|(?<![A-Za-z0-9_])(?P<auth>authorization(?:\\?[\"'])?[ \t]*(?:[:=]|%3D)[ \t]*)"
+    r"|(?<![A-Za-z0-9_])(?P<kv>" + _SECRET_KEY_NAMES + r"(?:\\?[\"'])?[ \t]*(?:[:=]|%3D)[ \t]*)"
+    r"|(?<![A-Za-z0-9_])(?P<bearer>bearer[ \t]+)"
+    r"|(?<![A-Za-z0-9_])(?P<code>code(?:=|%3D))"
+)
+_AUTH_SCHEME_RE = re.compile(r"([A-Za-z][A-Za-z0-9._-]*)[ \t]+")
+_RAW_VALUE_RE = re.compile(r"[^\"'&\s,}\]]+")
+_BEARER_VALUE_RE = re.compile(r"[^\s\"'&,}\]]+")
+_KV_PARAM_KEY_RE = re.compile(r"[A-Za-z0-9_.-]+[ \t]*=[ \t]*")
+_COMMA_SEP_RE = re.compile(r"[ \t]*,[ \t]*")
+_REDACTED_TOKEN = "[REDACTED]"
+_REDACTED_DELIMS = frozenset(",&;}]\"')\\")
+
+
+def _is_redacted_at(text: str, pos: int) -> bool:
+    if not text.startswith(_REDACTED_TOKEN, pos):
+        return False
+    end = pos + len(_REDACTED_TOKEN)
+    return end == len(text) or text[end].isspace() or text[end] in _REDACTED_DELIMS
+
+
+def _match_value_end(text: str, pos: int, regex: re.Pattern[str]) -> int:
+    if text.startswith(_REDACTED_TOKEN, pos):
+        cur = pos + len(_REDACTED_TOKEN)
+        m = regex.match(text, cur)
+        return m.end() if m else cur
+    m = regex.match(text, pos)
+    return m.end() if m else pos
+
+
+def _opening_quote(text: str, pos: int) -> str | None:
+    if text.startswith('\\"', pos):
+        return '\\"'
+    if text.startswith("\\'", pos):
+        return "\\'"
+    if pos < len(text) and text[pos] in ('"', "'"):
+        return text[pos]
+    return None
+
+
+def _scan_quoted(text: str, pos: int, quote: str) -> int:
+    """Linear O(n) scanner returning the end index of a quoted value (handles escapes & unclosed quotes)."""
+    n = len(text)
+    escaped = len(quote) == 2
+    qchar = quote[-1]
+    i = pos + len(quote)
+    while i < n:
+        ch = text[i]
+        if ch in ("\r", "\n"):
+            return i  # unclosed quote: redact through end of line
+        if ch == "\\":
+            j = i
+            while j < n and text[j] == "\\":
+                j += 1
+            run = j - i
+            if j < n and text[j] == qchar:
+                if escaped:
+                    # Double-encoded JSON: closing \" has 1, 5, 9... backslashes; escaped \" has 3, 7...
+                    if run % 4 == 1:
+                        return j + 1
+                else:
+                    # Standard quoted string: even run leaves quote unescaped (closing).
+                    if run % 2 == 0:
+                        return j + 1
+                i = j + 1
+                continue
+            i = j
+            continue
+        if not escaped and ch == qchar:
+            return i + 1
+        i += 1
+    return n  # unclosed quote: redact through end of string
+
+
+def _consume_kv_params(text: str, pos: int) -> int:
+    """Consume comma-separated key=value auth parameters (e.g. Digest, AWS4-HMAC-SHA256) in O(n)."""
+    n = len(text)
+    end = pos
+    while pos < n:
+        km = _KV_PARAM_KEY_RE.match(text, pos)
+        if not km:
+            break
+        vpos = km.end()
+        q = _opening_quote(text, vpos)
+        if q is not None:
+            vpos = _scan_quoted(text, vpos, q)
+        else:
+            vm = _RAW_VALUE_RE.match(text, vpos)
+            vpos = vm.end() if vm else vpos
+        end = vpos
+        sm = _COMMA_SEP_RE.match(text, vpos)
+        if not sm:
+            break
+        pos = sm.end()
+    return end
+
+
+def _consume_auth_value(text: str, pos: int) -> tuple[str, int]:
+    """Redact credential value after an Authorization: label safely in linear time."""
+    n = len(text)
+    if pos >= n:
+        return "", pos
+    q = _opening_quote(text, pos)
+    if q is not None:
+        return f"{q}[REDACTED]{q}", _scan_quoted(text, pos, q)
+    if _is_redacted_at(text, pos):
+        return _REDACTED_TOKEN, pos + len(_REDACTED_TOKEN)
+    if _KV_PARAM_KEY_RE.match(text, pos):
+        end = _consume_kv_params(text, pos)
+        if end > pos:
+            return "[REDACTED]", end
+    sm = _AUTH_SCHEME_RE.match(text, pos)
+    if sm:
+        scheme = sm.group(1)
+        after = sm.end()
+        if after >= n or text[after] in ("\r", "\n"):
+            return text[pos:after], after
+        q2 = _opening_quote(text, after)
+        if q2 is not None:
+            return f"{scheme} {q2}[REDACTED]{q2}", _scan_quoted(text, after, q2)
+        if _is_redacted_at(text, after):
+            return f"{scheme} {_REDACTED_TOKEN}", after + len(_REDACTED_TOKEN)
+        if scheme.lower() in ("digest", "aws4-hmac-sha256") or _KV_PARAM_KEY_RE.match(text, after):
+            end = _consume_kv_params(text, after)
+            if end > after:
+                return f"{scheme} [REDACTED]", end
+        vend = _match_value_end(text, after, _RAW_VALUE_RE)
+        if vend > after:
+            return f"{scheme} [REDACTED]", vend
+        return text[pos:after], after
+    vend = _match_value_end(text, pos, _RAW_VALUE_RE)
+    if vend > pos:
+        return "[REDACTED]", vend
+    return "", pos
+
+
+def _consume_kv_value(text: str, pos: int) -> tuple[str, int]:
+    q = _opening_quote(text, pos)
+    if q is not None:
+        return f"{q}[REDACTED]{q}", _scan_quoted(text, pos, q)
+    if _is_redacted_at(text, pos):
+        return _REDACTED_TOKEN, pos + len(_REDACTED_TOKEN)
+    vend = _match_value_end(text, pos, _RAW_VALUE_RE)
+    if vend > pos:
+        return "[REDACTED]", vend
+    return "", pos
 
 
 class SecretError(RuntimeError):
@@ -44,28 +195,94 @@ def key_source() -> str:
 
 
 def is_encrypted(value: object) -> bool:
-    return isinstance(value, str) and value.startswith(ENC_PREFIX)
+    return isinstance(value, str) and (value.startswith(ENC_PREFIX) or value.startswith(ENC_V2_PREFIX))
 
 
 def redact(text: str) -> str:
-    """Mask accidental secret or token substrings before writing to logs."""
-    out = str(text)
-    out = _REDACT_PATTERNS[0].sub("enc:v1:[REDACTED]", out)
-    out = _REDACT_PATTERNS[1].sub(r"\1[REDACTED]", out)
-    out = _REDACT_PATTERNS[2].sub(r"\1[REDACTED]", out)
-    out = _REDACT_PATTERNS[3].sub(r"\1[REDACTED]", out)
-    return out
+    """Mask accidental secret or token substrings in O(n) time before writing to logs."""
+    src = str(text)
+    if not src:
+        return src
+    parts: list[str] = []
+    pos = 0
+    n = len(src)
+    while pos < n:
+        match = _REDACT_TOKEN_RE.search(src, pos)
+        if not match:
+            parts.append(src[pos:])
+            break
+        parts.append(src[pos:match.start()])
+        if match.group("enc") is not None:
+            parts.append(match.group("enc"))
+            parts.append("[REDACTED]")
+            pos = match.end()
+        elif match.group("auth") is not None:
+            parts.append(match.group("auth"))
+            repl, pos = _consume_auth_value(src, match.end())
+            parts.append(repl)
+        elif match.group("kv") is not None:
+            parts.append(match.group("kv"))
+            repl, pos = _consume_kv_value(src, match.end())
+            parts.append(repl)
+        elif match.group("bearer") is not None:
+            parts.append(match.group("bearer"))
+            vpos = match.end()
+            q = _opening_quote(src, vpos)
+            if q is not None:
+                parts.append(f"{q}[REDACTED]{q}")
+                pos = _scan_quoted(src, vpos, q)
+            elif _is_redacted_at(src, vpos):
+                parts.append(_REDACTED_TOKEN)
+                pos = vpos + len(_REDACTED_TOKEN)
+            else:
+                vend = _match_value_end(src, vpos, _BEARER_VALUE_RE)
+                if vend > vpos:
+                    parts.append("[REDACTED]")
+                    pos = vend
+                else:
+                    pos = vpos
+        else:  # code= / code%3D
+            parts.append(match.group("code"))
+            rm = _RAW_VALUE_RE.match(src, match.end())
+            if rm:
+                parts.append("[REDACTED]")
+                pos = rm.end()
+            else:
+                pos = match.end()
+    return "".join(parts)
+
+
+def _is_raw_fernet_key(candidate: bytes) -> bool:
+    try:
+        Fernet(candidate)
+        return True
+    except Exception:
+        return False
 
 
 def _derive_fernet_key(raw: str) -> bytes:
-    """Accept a valid Fernet key directly, or derive one from an arbitrary passphrase."""
+    """Accept a valid Fernet key directly, or derive a legacy v1 key via SHA-256."""
     candidate = raw.strip().encode("utf-8")
-    try:
-        Fernet(candidate)
+    if _is_raw_fernet_key(candidate):
         return candidate
-    except Exception:
-        digest = hashlib.sha256(candidate).digest()
-        return base64.urlsafe_b64encode(digest)
+    digest = hashlib.sha256(candidate).digest()
+    return base64.urlsafe_b64encode(digest)
+
+
+def _derive_fernet_key_v2(raw: str) -> bytes:
+    """Derive a v2 Fernet key from an arbitrary passphrase using PBKDF2-HMAC-SHA256 (thread-safe cache)."""
+    candidate = raw.strip().encode("utf-8")
+    with _v2_key_lock:
+        cached = _v2_key_cache.get(candidate)
+        if cached is not None:
+            return cached
+    digest = hashlib.pbkdf2_hmac("sha256", candidate, _PBKDF2_SALT, _PBKDF2_ITERATIONS, dklen=32)
+    key = base64.urlsafe_b64encode(digest)
+    with _v2_key_lock:
+        if len(_v2_key_cache) >= 8:
+            _v2_key_cache.clear()
+        _v2_key_cache[candidate] = key
+    return key
 
 
 def _read_key_file(path: Path) -> bytes:
@@ -84,21 +301,28 @@ def _read_key_file(path: Path) -> bytes:
             f"Stored key file {KEY_FILENAME} is unreadable or invalid. "
             "Restore it or set AUTOSHORTS_MASTER_KEY."
         ) from exc
-    os.chmod(path, 0o600)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
     return raw
 
 
 def _write_key_file(path: Path, key: bytes) -> bytes:
     """Create the key file atomically with strict 0600 permissions without overwriting."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(path, flags, 0o600)
     except FileExistsError:
         return _read_key_file(path)
     try:
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as fh:
             fh.write(key + b"\n")
             fh.flush()
@@ -143,25 +367,39 @@ def _fernet(data_dir: Path, create: bool = True) -> Fernet:
 
 
 def encrypt(value: str | None, data_dir: Path) -> str | None:
-    """Encrypt a non-empty string with Fernet, prefixed with ``enc:v1:``."""
+    """Encrypt a non-empty string with Fernet (``enc:v1:`` for raw Fernet keys, ``enc:v2:`` for passphrases)."""
     if value is None or value == "":
         return value
     text = str(value)
     if is_encrypted(text):
         return text
+    env_raw = os.environ.get("AUTOSHORTS_MASTER_KEY", "").strip()
+    if env_raw and not _is_raw_fernet_key(env_raw.encode("utf-8")):
+        token = Fernet(_derive_fernet_key_v2(env_raw)).encrypt(text.encode("utf-8")).decode("ascii")
+        return f"{ENC_V2_PREFIX}{token}"
     token = _fernet(data_dir, create=True).encrypt(text.encode("utf-8")).decode("ascii")
     return f"{ENC_PREFIX}{token}"
 
 
 def decrypt(value: str | None, data_dir: Path) -> str | None:
-    """Decrypt an ``enc:v1:`` value. Returns legacy plaintext unchanged for migration."""
+    """Decrypt an ``enc:v1:`` or ``enc:v2:`` value. Returns legacy plaintext unchanged for migration."""
     if value is None or value == "":
         return value
     text = str(value)
     if not is_encrypted(text):
         return text
-    token = text[len(ENC_PREFIX):].encode("ascii")
+    is_v2 = text.startswith(ENC_V2_PREFIX)
+    prefix = ENC_V2_PREFIX if is_v2 else ENC_PREFIX
     try:
+        token = text[len(prefix):].encode("ascii")
+        if is_v2:
+            env_raw = os.environ.get("AUTOSHORTS_MASTER_KEY", "").strip()
+            if not env_raw:
+                raise SecretError(
+                    "Stored enc:v2 secret requires AUTOSHORTS_MASTER_KEY passphrase to decrypt."
+                )
+            key = _derive_fernet_key_v2(env_raw)
+            return Fernet(key).decrypt(token).decode("utf-8")
         return _fernet(data_dir, create=False).decrypt(token).decode("utf-8")
     except InvalidToken as exc:
         raise SecretError(
@@ -179,10 +417,13 @@ def decrypt(value: str | None, data_dir: Path) -> str | None:
 def status(data_dir: Path) -> dict:
     """Return non-sensitive encryption status suitable for API/UI display."""
     path = key_path(data_dir)
-    present = path.is_file()
+    present = (not path.is_symlink()) and path.is_file()
     mode_ok = None
     if present:
-        mode_ok = (path.stat().st_mode & 0o777) == 0o600
+        try:
+            mode_ok = (path.stat().st_mode & 0o777) == 0o600
+        except OSError:
+            mode_ok = False
     return {
         "enabled": True,
         "algorithm": "fernet",

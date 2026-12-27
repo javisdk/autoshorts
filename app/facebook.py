@@ -22,14 +22,20 @@ def upload(acc, post, target, progress):
         try:
             st = meta.get(f"/{resume['video_id']}", token, "estado subida Facebook", fields="status")
             offset = int(((st.get("status") or {}).get("uploading_phase") or {}).get("bytes_transferred") or 0)
-        except Exception:
+        except PermanentError:
             resume = {}
     if not resume.get("video_id"):
         resume = meta.post(f"/{page}/video_reels", token, "iniciar Reel de Facebook", upload_phase="start")
         db.update("targets", target["id"], resume=json.dumps(resume))
         offset = 0
 
-    meta.rupload(resume["upload_url"], token, post["video_path"], offset, progress, "subida Reel de Facebook")
+    safe_path = db.safe_child_path(db.VIDEOS_DIR, post["video_path"])
+    if not safe_path or not safe_path.is_file():
+        raise PermanentError("subida Reel de Facebook: archivo de vídeo no válido o inexistente")
+    if offset < safe_path.stat().st_size:
+        meta.rupload(resume["upload_url"], token, post["video_path"], offset, progress, "subida Reel de Facebook")
+    else:
+        progress(1.0)
 
     fields = dict(upload_phase="finish", video_id=resume["video_id"], video_state="PUBLISHED",
                   description=meta.caption(post, "facebook")[:2200])
@@ -55,7 +61,11 @@ def status(acc, video_id):
             raise PermanentError(f"Facebook rechazó el Reel: {errs}")
     if st.get("video_status") == "error":
         raise PermanentError("Facebook rechazó el Reel")
-    published = (st.get("publishing_phase") or {}).get("status") == "complete" or st.get("video_status") == "ready"
+    pub_phase = st.get("publishing_phase")
+    if isinstance(pub_phase, dict) and pub_phase.get("status"):
+        published = pub_phase.get("status") == "complete"
+    else:
+        published = st.get("video_status") == "ready"
     if not published:
         return False, None, st.get("video_status")
     link = d.get("permalink_url") or f"/reel/{video_id}"

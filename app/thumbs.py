@@ -1,5 +1,6 @@
 """Miniaturas: fotogramas del vídeo para elegirlas en el panel y para subirlas a YouTube.
 Por defecto se usa el último fotograma como cierre."""
+import hashlib
 import math
 import os
 import subprocess
@@ -31,23 +32,33 @@ def frame(video_path, at, duration, width=1280):
     CACHE.mkdir(parents=True, exist_ok=True)
     os.chmod(CACHE, 0o700)
     src = Path(video_path).resolve()
-    key = f"{src.stem}-{src.stat().st_size}-{'end' if t is None else f'{t:.2f}'}-{width}.jpg"
+    st = src.stat()
+    digest = hashlib.sha256(
+        f"{src}:{st.st_size}:{st.st_mtime_ns}:{'end' if t is None else f'{t:.2f}'}:{width}".encode("utf-8")
+    ).hexdigest()[:24]
+    key = f"{digest}.jpg"
     out = db.safe_child_path(CACHE, CACHE / key)
     if out is None:
         raise ValueError("Ruta de miniatura no válida")
-    if out.is_file():
+    if out.is_file() and out.stat().st_size > 0:
         return out
     seek = ["-sseof", "-0.2"] if t is None else ["-ss", f"{t:.3f}"]
     fd, tmp_name = tempfile.mkstemp(prefix=".thumb-", suffix=".jpg", dir=str(CACHE))
-    os.fchmod(fd, 0o600)
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, 0o600)
     os.close(fd)
     try:
         for q in (2, 5, 9):
             subprocess.run(["ffmpeg", "-v", "error", "-y", *seek, "-i", str(src), "-frames:v", "1",
                             "-vf", f"scale='min({width},iw)':-2", "-q:v", str(q), tmp_name],
                            check=True, capture_output=True, timeout=60)
-            if os.path.getsize(tmp_name) < 2_000_000:
+            sz = os.path.getsize(tmp_name)
+            if sz == 0:
+                raise RuntimeError("ffmpeg generó una miniatura vacía")
+            if sz < 2_000_000:
                 break
+        if os.path.getsize(tmp_name) == 0:
+            raise RuntimeError("ffmpeg generó una miniatura vacía")
         os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, out)
     except Exception:
@@ -56,6 +67,12 @@ def frame(video_path, at, duration, width=1280):
         except OSError:
             pass
         raise
-    for old in sorted(CACHE.glob("*.jpg"), key=lambda p: p.stat().st_mtime)[:-300]:
-        old.unlink()
+    candidates = []
+    for p in CACHE.glob("*.jpg"):
+        try:
+            candidates.append((p.stat().st_mtime, p))
+        except FileNotFoundError:
+            continue
+    for _, old in sorted(candidates)[:-300]:
+        old.unlink(missing_ok=True)
     return out
