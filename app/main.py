@@ -1,6 +1,8 @@
 """API + interfaz web. Arranque: python -m app  (escucha solo en 127.0.0.1)."""
+import hmac
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -9,21 +11,39 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import db, meta, series_config, series_scheduler, thumbs, tiktok, worker, youtube
+from . import db, meta, secrets as app_secrets, series_config, series_scheduler, thumbs, tiktok, worker, youtube
 from .common import AuthError, PermanentError
 
 STATIC = Path(__file__).parent / "static"
 PORT = int(os.environ.get("AUTOSHORTS_PORT", 8790))
-SECRET_KEYS = ("youtube_client_secret", "tiktok_client_secret", "meta_app_secret")
+MAX_UPLOAD_BYTES = max(1, int(os.environ.get("AUTOSHORTS_MAX_UPLOAD_MB", "1024"))) * 1024 * 1024
+OAUTH_STATE_TTL = 1800
+OAUTH_MAX_STATES = 128
+SECRET_KEYS = app_secrets.SECRET_SETTING_KEYS
 OAUTH = {"youtube": (youtube, "youtube_client_id"), "tiktok": (tiktok, "tiktok_client_key"), "meta": (meta, "meta_app_id")}
 VIDEO_EXT = {".mp4", ".mov", ".webm", ".m4v"}
+_META_VERSION_RE = re.compile(r"^v\d+\.\d+$")
+_BAD_HOST_CHARS = set(" \t\r\n/\\?#@")
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: https:; media-src 'self' blob:; font-src 'self'; "
+        "connect-src 'self'; object-src 'none'; base-uri 'self'; "
+        "form-action 'self'; frame-ancestors 'none'"
+    ),
+}
 _oauth_states = {}  # state -> (platform, ts)
+_oauth_lock = threading.Lock()
 _stop = threading.Event()
 
 
@@ -47,16 +67,25 @@ def _allowed_hosts():
     return {"localhost", "127.0.0.1", *extra, *({pub.lower()} if pub else set())}
 
 
+def _apply_security_headers(response):
+    for key, value in _SECURITY_HEADERS.items():
+        response.headers.setdefault(key, value)
+    return response
+
+
 @app.middleware("http")
 async def local_only(request: Request, call_next):
     """Protege contra webs maliciosas que intenten usar este localhost (DNS rebinding / CSRF)."""
     raw_host = (request.headers.get("host") or "").strip()
-    host = raw_host.rsplit(":", 1)[0].strip("[]").lower() if ":" in raw_host else raw_host.lower()
+    if not raw_host or any(ch in _BAD_HOST_CHARS or ord(ch) < 32 for ch in raw_host):
+        return _apply_security_headers(JSONResponse({"detail": "host no permitido"}, 403))
+    host = (urlparse(f"//{raw_host}").hostname or "").lower()
     if host not in _allowed_hosts():
-        return JSONResponse({"detail": "host no permitido"}, 403)
+        return _apply_security_headers(JSONResponse({"detail": "host no permitido"}, 403))
     if request.method not in ("GET", "HEAD") and request.headers.get("x-autoshorts") != "1":
-        return JSONResponse({"detail": "falta cabecera"}, 403)
-    return await call_next(request)
+        return _apply_security_headers(JSONResponse({"detail": "falta cabecera"}, 403))
+    response = await call_next(request)
+    return _apply_security_headers(response)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -86,6 +115,8 @@ def state():
         "series": [_series_summary(r) for r in db.q("SELECT * FROM series ORDER BY id")],
         "disk_free_gb": round(shutil.disk_usage(db.DATA_DIR).free / 1e9, 1),
         "next_slots": next_slots(5),
+        "generator_configured": series_scheduler.is_generator_configured(),
+        "secrets": app_secrets.status(db.DATA_DIR),
     }
 
 
@@ -101,7 +132,9 @@ def health():
         "db_ok": db_ok,
         "worker_alive": time.time() - worker.STATE["heartbeat"] < 60,
         "ffmpeg_available": bool(shutil.which("ffmpeg") and shutil.which("ffprobe")),
-        "generator_configured": bool(series_scheduler.GENERATOR and series_scheduler.GENERATOR.is_file()),
+        "generator_configured": series_scheduler.is_generator_configured(),
+        "secrets_encrypted": True,
+        "secrets_key_source": app_secrets.key_source(),
     }
 
 
@@ -117,6 +150,35 @@ def accounts():
     return rows
 
 
+def _issue_oauth_state(platform: str) -> str:
+    now = time.time()
+    state = secrets.token_urlsafe(24)
+    with _oauth_lock:
+        expired = [k for k, (_, ts) in _oauth_states.items() if now - ts > OAUTH_STATE_TTL]
+        for k in expired:
+            _oauth_states.pop(k, None)
+        while len(_oauth_states) >= OAUTH_MAX_STATES:
+            oldest = min(_oauth_states, key=lambda k: _oauth_states[k][1])
+            _oauth_states.pop(oldest, None)
+        _oauth_states[state] = (platform, now)
+    return state
+
+
+def _consume_oauth_state(platform: str, state: str) -> bool:
+    if not state:
+        return False
+    now = time.time()
+    with _oauth_lock:
+        matched_key = None
+        for key in list(_oauth_states):
+            if hmac.compare_digest(key, state):
+                matched_key = key
+        if matched_key is None:
+            return False
+        plat, ts = _oauth_states.pop(matched_key)
+        return plat == platform and (now - ts) <= OAUTH_STATE_TTL
+
+
 @app.get("/connect/{platform}")
 def connect(platform: str):
     if platform in ("instagram", "facebook"):
@@ -126,17 +188,14 @@ def connect(platform: str):
         raise HTTPException(404)
     if not db.setting(key):
         return RedirectResponse("/#ajustes?falta=" + platform)
-    state = secrets.token_urlsafe(24)
-    _oauth_states[state] = (platform, time.time())
-    return RedirectResponse(mod.auth_url(state))
+    return RedirectResponse(mod.auth_url(_issue_oauth_state(platform)))
 
 
 def _finish_oauth(platform, code, state, error=None):
-    st = _oauth_states.pop(state or "", None)
+    if not _consume_oauth_state(platform, state or ""):
+        return "Enlace de autorización caducado o no válido; vuelve a pulsar Conectar"
     if error:
         return f"{platform} canceló o denegó el permiso: {error}"
-    if not st or st[0] != platform or time.time() - st[1] > 1800:
-        return "Enlace de autorización caducado o no válido; vuelve a pulsar Conectar"
     try:
         ids = OAUTH[platform][0].connect(code)
         for acc_id in ids if isinstance(ids, list) else [ids]:
@@ -150,7 +209,7 @@ def _finish_oauth(platform, code, state, error=None):
 
 
 def _oauth_redirect(err):
-    return RedirectResponse("/#cuentas" + (f"?error={err[:300]}" if err else "?ok=1"))
+    return RedirectResponse("/#cuentas" + (f"?error={quote(str(err)[:300], safe='')}" if err else "?ok=1"))
 
 
 @app.get("/oauth/youtube/callback")
@@ -238,8 +297,9 @@ def next_slots(n, exclude=()):
 def probe(path):
     """Duración y resolución con ffprobe si está instalado; si no, se omite."""
     try:
+        resolved = str(Path(path).resolve())
         out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-                              "stream=width,height:format=duration", "-of", "json", str(path)],
+                              "stream=width,height:format=duration", "-of", "json", resolved],
                              capture_output=True, text=True, timeout=60).stdout
         d = json.loads(out)
         st = (d.get("streams") or [{}])[0]
@@ -287,32 +347,54 @@ def create_post(file: UploadFile = File(...), title: str = Form(""), description
                 tags: str = Form(""), tiktok_caption: str = Form(""), instagram_caption: str = Form(""),
                 facebook_caption: str = Form(""), account_ids: str = Form(...),
                 schedule_mode: str = Form("now"), scheduled_at: float = Form(0), options: str = Form("{}")):
-    ids = [int(i) for i in account_ids.split(",") if i.strip()]
+    try:
+        ids = sorted({int(i) for i in account_ids.split(",") if i.strip()})
+    except ValueError as exc:
+        raise HTTPException(400, "Cuentas no válidas") from exc
     if not ids:
         raise HTTPException(400, "Elige al menos una cuenta")
-    ext = Path(file.filename or "").suffix.lower()
+    found_accs = db.q(f"SELECT id, platform FROM accounts WHERE id IN ({','.join('?' * len(ids))})", ids)
+    if len(found_accs) != len(ids):
+        raise HTTPException(400, "Alguna de las cuentas elegidas no existe")
+    safe_name = Path(file.filename or "video").name[:255]
+    ext = Path(safe_name).suffix.lower()
     if ext not in VIDEO_EXT:
         raise HTTPException(400, f"Formato no soportado ({ext}); usa {', '.join(sorted(VIDEO_EXT))}")
+    db.VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(db.VIDEOS_DIR, 0o700)
     dest = db.VIDEOS_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}{ext}"
-    with open(dest, "wb") as out:
-        shutil.copyfileobj(file.file, out, 4 * 1024 * 1024)
-
-    when = {"now": time.time(), "at": scheduled_at}.get(schedule_mode)
-    if schedule_mode == "slot":
-        slots = next_slots(1)
-        when = slots[0] if slots else time.time()
-    duration, w, h = probe(dest)
-    now = time.time()
-    post_id = db.x("""INSERT INTO posts(video_path, original_name, size, duration, width, height, title, description,
-                      tags, tiktok_caption, instagram_caption, facebook_caption, options, scheduled_at, created_at)
-                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                   (str(dest), file.filename, dest.stat().st_size, duration, w, h, title.strip(), description.strip(),
-                    tags.strip(), tiktok_caption.strip(), instagram_caption.strip(), facebook_caption.strip(),
-                    json.dumps(db.loads(options)), when or now, now))
-    for acc_id in ids:
-        db.x("INSERT INTO targets(post_id, account_id, status, updated_at) VALUES(?,?, 'pending', ?)",
-             (post_id, acc_id, now))
-    db.log("info", f"Encolado «{title or file.filename}» para {len(ids)} cuenta(s) el "
+    size = 0
+    try:
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(dest, flags, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            while chunk := file.file.read(4 * 1024 * 1024):
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(413, f"El vídeo supera el límite máximo ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB)")
+                out.write(chunk)
+        when = {"now": time.time(), "at": scheduled_at}.get(schedule_mode)
+        if schedule_mode == "slot":
+            slots = next_slots(1)
+            when = slots[0] if slots else time.time()
+        duration, w, h = probe(dest)
+        now = time.time()
+        post_id = db.x("""INSERT INTO posts(video_path, original_name, size, duration, width, height, title, description,
+                          tags, tiktok_caption, instagram_caption, facebook_caption, options, scheduled_at, created_at)
+                          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       (str(dest), safe_name, size, duration, w, h, title.strip(), description.strip(),
+                        tags.strip(), tiktok_caption.strip(), instagram_caption.strip(), facebook_caption.strip(),
+                        json.dumps(db.loads(options)), when or now, now))
+        for acc_id in ids:
+            db.x("INSERT INTO targets(post_id, account_id, status, updated_at) VALUES(?,?, 'pending', ?)",
+                 (post_id, acc_id, now))
+    except Exception:
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    db.log("info", f"Encolado «{title or safe_name}» para {len(ids)} cuenta(s) el "
                    f"{datetime.fromtimestamp(when or now):%d/%m %H:%M}", post_id)
     worker.WAKE.set()
     warn = []
@@ -320,7 +402,7 @@ def create_post(file: UploadFile = File(...), title: str = Form(""), description
         warn.append("Dura más de 3 min: YouTube no lo tratará como Short")
     if w and h and w > h:
         warn.append("El vídeo es horizontal: los Shorts deben ser verticales o cuadrados")
-    plats = {r["platform"] for r in db.q(f"SELECT platform FROM accounts WHERE id IN ({','.join('?' * len(ids))})", ids)}
+    plats = {r["platform"] for r in found_accs}
     if duration and duration > 90 and plats & {"facebook", "instagram"}:
         warn.append("Dura más de 90 s: Facebook lo rechazará e Instagram no lo mostrará como Reel corto")
     return {"id": post_id, "scheduled_at": when, "warnings": warn}
@@ -354,8 +436,10 @@ def delete_post(post_id: int, keep_file: bool = False):
     if db.one("SELECT 1 FROM targets WHERE post_id=? AND status='running'", (post_id,)):
         raise HTTPException(409, "Se está subiendo ahora mismo; espera a que termine")
     db.x("DELETE FROM posts WHERE id=?", (post_id,))
-    if not keep_file and os.path.exists(p["video_path"]):
-        os.remove(p["video_path"])
+    if not keep_file:
+        safe_path = db.safe_child_path(db.VIDEOS_DIR, p["video_path"])
+        if safe_path and safe_path.is_file():
+            safe_path.unlink()
     return {"ok": True}
 
 
@@ -387,10 +471,11 @@ async def update_remote(target_id: int, request: Request):
 def post_frame(post_id: int, at: str = "end", w: int = 480):
     """Fotograma del vídeo para elegir miniatura (at = end | start | segundos)."""
     p = db.one("SELECT video_path, duration FROM posts WHERE id=?", (post_id,))
-    if not p or not os.path.exists(p["video_path"]):
+    safe_path = db.safe_child_path(db.VIDEOS_DIR, p["video_path"]) if p else None
+    if not safe_path or not safe_path.is_file():
         raise HTTPException(404, "El vídeo local ya no existe")
     try:
-        return FileResponse(thumbs.frame(p["video_path"], at, p["duration"], width=min(max(w, 160), 1280)),
+        return FileResponse(thumbs.frame(safe_path, at, p["duration"], width=min(max(w, 160), 1280)),
                             media_type="image/jpeg")
     except (ValueError, subprocess.SubprocessError) as e:
         raise HTTPException(400, f"No se pudo sacar ese fotograma: {e}") from e
@@ -434,9 +519,10 @@ def cancel_target(target_id: int):
 @app.get("/video/{post_id}")
 def video(post_id: int):
     p = db.one("SELECT video_path FROM posts WHERE id=?", (post_id,))
-    if not p or not os.path.exists(p["video_path"]):
+    safe_path = db.safe_child_path(db.VIDEOS_DIR, p["video_path"]) if p else None
+    if not safe_path or not safe_path.is_file():
         raise HTTPException(404)
-    return FileResponse(p["video_path"])
+    return FileResponse(safe_path)
 
 
 # ---------- plantillas, ajustes, registro, copia ----------
@@ -468,9 +554,24 @@ def delete_template(tpl_id: int):
 async def save_settings(request: Request):
     body = await request.json()
     for k in SECRET_KEYS:  # el valor enmascarado significa "sin cambios"
-        if body.get(k, "").startswith("••"):
+        val = body.get(k)
+        if isinstance(val, str) and val.startswith("••"):
             body.pop(k)
-    db.set_settings({k: (v.strip() if isinstance(v, str) else v) for k, v in body.items()})
+        elif val is None:
+            body.pop(k, None)
+    clean = {k: (v.strip() if isinstance(v, str) else v) for k, v in body.items()}
+    if "meta_graph_version" in clean and clean["meta_graph_version"]:
+        if not _META_VERSION_RE.match(str(clean["meta_graph_version"])):
+            raise HTTPException(400, "Versión de Graph API no válida (usa formato v26.0)")
+    for url_key, allow_empty in (("public_url", False), ("app_link", True)):
+        if url_key in clean:
+            raw = str(clean[url_key] or "")
+            if not raw and allow_empty:
+                continue
+            parsed = urlparse(raw)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise HTTPException(400, f"URL no válida para {url_key} (usa http:// o https://)")
+    db.set_settings(clean)
     return {"ok": True}
 
 
@@ -518,7 +619,7 @@ async def create_series(request: Request):
     except (ValueError, TypeError, KeyError) as exc:
         raise HTTPException(400, str(exc)) from exc
     now = time.time()
-    cols = {**clean, "kind": "daily_electricity", "status": "paused", "message": "Lista para configurar.",
+    cols = {**clean, "kind": "daily_series", "status": "paused", "message": "Lista para configurar.",
             "created_at": now, "updated_at": now}
     sid = db.x(f"INSERT INTO series({','.join(cols)}) VALUES({','.join('?' * len(cols))})", tuple(cols.values()))
     return series_scheduler.get(sid)
@@ -551,13 +652,17 @@ def delete_series(series_id: int):
 
 @app.post("/api/series/{series_id}/run")
 def run_series(series_id: int, queue: bool = False, test: bool = False):
-    """Genera ya el vídeo de hoy: vista previa (queue=false), publicar a la hora configurada (queue=true)
-    o prueba privada en YouTube en cuanto esté (test=true)."""
+    """Ejecuta el generador externo para hoy: vista previa (queue=false), publicar a la hora configurada
+    (queue=true) o prueba privada en YouTube (test=true)."""
     s = series_scheduler.get(series_id)
     if not s:
         raise HTTPException(404)
-    if not s["video_ready"]:
-        raise HTTPException(400, "El generador aún no admite este país e idioma")
+    if not series_scheduler.is_generator_configured():
+        raise HTTPException(
+            400,
+            "No hay generador externo configurado. Define AUTOSHORTS_GENERATOR_SCRIPT "
+            "para usar la generación automática o sube vídeos manualmente desde Publicar.",
+        )
     if not series_scheduler.start_run(series_id, _stop, queue, test):
         raise HTTPException(409, "Ya se está generando")
     return {"ok": True}
@@ -567,27 +672,34 @@ def run_series(series_id: int, queue: bool = False, test: bool = False):
 def series_video(series_id: int):
     s = series_scheduler.get(series_id)
     prefix = series_scheduler.VIDEO_PREFIX
-    vids = sorted(series_scheduler.output_dir(s).glob(f"{prefix}-*[0-9].mp4")) if s else []
-    if not vids:
+    out_dir = series_scheduler.output_dir(s) if s else None
+    vids = sorted(out_dir.glob(f"{prefix}-*[0-9].mp4")) if out_dir else []
+    safe_vid = db.safe_child_path(out_dir, vids[-1]) if vids and out_dir else None
+    if not safe_vid or not safe_vid.is_file():
         raise HTTPException(404, "Todavía no hay vídeo generado")
-    return FileResponse(vids[-1])
+    return FileResponse(safe_vid)
 
 
 @app.get("/api/series/{series_id}/sheet")
 def series_sheet(series_id: int):
     s = series_scheduler.get(series_id)
     prefix = series_scheduler.VIDEO_PREFIX
-    sheets = sorted(series_scheduler.output_dir(s).glob(f"{prefix}-*-youtube.txt")) if s else []
-    if not sheets:
+    out_dir = series_scheduler.output_dir(s) if s else None
+    sheets = sorted(out_dir.glob(f"{prefix}-*-youtube.txt")) if out_dir else []
+    if not sheets or not out_dir:
         return {}
-    guion = sheets[-1].with_name(sheets[-1].name.replace("-youtube.txt", "-guion.txt"))
-    date_part = sheets[-1].name[len(prefix) + 1:len(prefix) + 11]
-    return {**series_scheduler.read_sheet(sheets[-1]), "date": date_part,
-            "script": guion.read_text(encoding="utf-8") if guion.exists() else ""}
+    safe_sheet = db.safe_child_path(out_dir, sheets[-1])
+    if not safe_sheet or not safe_sheet.is_file():
+        return {}
+    guion = db.safe_child_path(out_dir, safe_sheet.with_name(safe_sheet.name.replace("-youtube.txt", "-guion.txt")))
+    date_part = safe_sheet.name[len(prefix) + 1:len(prefix) + 11]
+    return {**series_scheduler.read_sheet(safe_sheet), "date": date_part,
+            "script": guion.read_text(encoding="utf-8") if guion and guion.is_file() else ""}
 
 
 @app.get("/api/logs")
 def logs(limit: int = 300, level: str = ""):
+    limit = min(max(int(limit), 1), 1000)
     if level:
         return db.q("SELECT * FROM logs WHERE level=? ORDER BY id DESC LIMIT ?", (level, limit))
     return db.q("SELECT * FROM logs ORDER BY id DESC LIMIT ?", (limit,))
@@ -597,4 +709,7 @@ def logs(limit: int = 300, level: str = ""):
 def download_backup():
     db.backup()
     latest = sorted(db.BACKUP_DIR.glob("autoshorts-*.db"))[-1]
-    return FileResponse(latest, filename=latest.name)
+    safe_latest = db.safe_child_path(db.BACKUP_DIR, latest)
+    if not safe_latest or not safe_latest.is_file():
+        raise HTTPException(404)
+    return FileResponse(safe_latest, filename=safe_latest.name)

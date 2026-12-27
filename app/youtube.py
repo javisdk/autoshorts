@@ -3,7 +3,7 @@ Subida reanudable: si se corta o se reinicia el PC, continúa desde el último b
 import json
 import os
 import time
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from . import db
 from .common import AuthError, PermanentError, TIMEOUT, raise_for, session
@@ -59,11 +59,13 @@ def connect(code):
     if existing:
         db.update("accounts", existing["id"], **fields)
         return existing["id"]
-    return db.x("""INSERT INTO accounts(platform, external_id, name, avatar, stats, access_token, refresh_token,
-                   token_expires_at, scopes, status, synced_at, created_at, updated_at)
-                   VALUES('youtube',?,?,?,?,?,?,?,?, 'ok', ?, ?, ?)""",
-                (ch["id"], fields["name"], fields["avatar"], fields["stats"], fields["access_token"],
-                 fields["refresh_token"], fields["token_expires_at"], fields["scopes"], now, now, now))
+    acc_id = db.x(
+        """INSERT INTO accounts(platform, external_id, status, created_at, updated_at)
+           VALUES('youtube',?, 'ok', ?, ?)""",
+        (ch["id"], now, now),
+    )
+    db.update("accounts", acc_id, **fields)
+    return acc_id
 
 
 def access_token(acc):
@@ -149,6 +151,8 @@ def upload(acc, post, target, progress):
                             "X-Upload-Content-Type": "video/*"})
         raise_for(r, "iniciar subida YouTube")
         upload_url = r.headers["Location"]
+        if urlparse(upload_url).scheme != "https":
+            raise PermanentError("YouTube devolvió una URL de subida no HTTPS")
         db.update("targets", target["id"], resume=upload_url)
         offset = 0
 
@@ -185,6 +189,8 @@ def _fit_tags(tags):
 
 
 def _query_offset(s, url, token, size):
+    if urlparse(url).scheme != "https":
+        return None
     r = s.put(url, headers={"Authorization": f"Bearer {token}", "Content-Range": f"bytes */{size}"}, timeout=TIMEOUT)
     if r.status_code == 308:
         rng = r.headers.get("Range")

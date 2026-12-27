@@ -1,6 +1,8 @@
 """Errores compartidos y utilidades HTTP para las integraciones."""
 import requests
 
+from . import secrets as app_secrets
+
 TIMEOUT = (15, 120)  # (conexión, lectura) en segundos
 
 
@@ -22,7 +24,7 @@ def raise_for(resp, what):
     """Clasifica errores HTTP: 401 -> AuthError, 4xx -> PermanentError, resto -> reintentable."""
     if resp.status_code < 400:
         return
-    body = resp.text[:600]
+    body = app_secrets.redact(resp.text[:600])
     if resp.status_code == 401:
         raise AuthError(f"{what}: no autorizado ({body})")
     if resp.status_code in (400, 403, 404, 413, 422) and "quota" not in body.lower() and "rate" not in body.lower():

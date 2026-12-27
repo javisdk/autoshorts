@@ -38,6 +38,8 @@ WorkingDirectory=${DIR}
 Environment=AUTOSHORTS_HOST=${HOST}
 Environment=AUTOSHORTS_PORT=${PORT}
 Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=true
+UMask=0077
 ExecStart=${DIR}/.venv/bin/python -m app
 Restart=always
 RestartSec=5

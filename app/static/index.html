@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>AutoShorts</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='9' fill='%23ffd34d'/><path d='M18 5 9 18h6l-2 9 9-13h-6z' fill='%231b1600'/></svg>">
-<link rel="stylesheet" href="/static/style.css?v=6">
-<script>try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = JSON.parse(t); } catch {}</script>
+<link rel="stylesheet" href="/static/style.css?v=7">
+<script src="/static/theme.js?v=1"></script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -88,6 +88,7 @@
   </div>
 
   <div class="attention" id="attention"></div>
+  <div id="onboarding" class="card onboarding" hidden></div>
 
   <div class="kpis">
     <a class="kpi" href="#programacion"><span class="k-label"><svg class="i"><use href="#i-cal"/></svg>En cola</span><b id="k-pending">–</b><span class="k-sub" id="k-next">Nada programado</span></a>
@@ -154,7 +155,7 @@
           <div id="se-ready"></div>
         </div>
         <div class="card"><div class="card-head"><h3>¿Una cuenta por país o una para todos?</h3></div>
-          <p class="muted small">Ninguna plataforma deja que una sola publicación muestre a cada persona los precios de su país en su idioma: el vídeo es el mismo para todos. Por eso cada país lleva su propia automatización. Lo que sí cambia por plataforma es si te compensa abrir una cuenta por país o publicar varios países en la misma.</p>
+          <p class="muted small">Cada publicación muestra el mismo vídeo a todo el público. Si creas contenido en varios países o idiomas, separa cada línea en su propia automatización y elige las cuentas adecuadas.</p>
           <div class="strategy" id="se-strategy" style="margin-top:12px"></div></div>
       </div>
 
@@ -169,15 +170,13 @@
 
       <div class="pane" data-pane="horario">
         <div class="card recommend" id="se-recommend">
-          <div class="row"><span class="rec-icon"><svg class="i"><use href="#i-zap"/></svg></span><div class="grow"><h3>Horario recomendado: se genera a las 07:30 y se publica a las 08:00</h3>
-            <p class="muted small">Cada Short se hace justo antes de salir, con los precios del día que empieza.</p></div>
+          <div class="row"><span class="rec-icon"><svg class="i"><use href="#i-zap"/></svg></span><div class="grow"><h3>Horario sugerido: generar a las 08:30 y publicar a las 09:00</h3>
+            <p class="muted small">Cada vídeo se prepara 30 minutos antes de salir, todos los días.</p></div>
             <button class="primary sm" id="se-apply-rec">Aplicar</button></div>
           <ul class="why small">
-            <li><b>Datos del día:</b> se genera a las 07:30 con los precios oficiales de Red Eléctrica para hoy (definitivos desde la víspera), y tarda unos 6 minutos.</li>
-            <li><b>Solo horas que quedan:</b> la hora más barata y la más cara se eligen entre las que aún no han pasado a las 08:00.</li>
-            <li><b>Útil cuando aún sirve:</b> las horas baratas suelen ser al mediodía o de noche; a las 08:00 todavía se pueden aprovechar.</li>
-            <li><b>Más alcance:</b> un Short se sigue repartiendo 24-48 h; saliendo temprano acumula vistas en el desayuno, la comida y la tarde.</li>
-            <li><b>Si el PC está apagado a las 07:30:</b> se genera al encenderlo y se publica en cuanto esté listo, hasta 4 h tarde.</li>
+            <li><b>Margen seguro:</b> empieza 30 minutos antes para dar tiempo al generador externo y a la subida.</li>
+            <li><b>Recuperación automática:</b> si el equipo estaba apagado a esa hora, se ejecuta al arrancar (hasta 4 h después).</li>
+            <li><b>Modo víspera opcional:</b> también puedes preparar el vídeo del día siguiente la noche anterior.</li>
           </ul>
         </div>
         <div class="card stack">
@@ -187,12 +186,12 @@
           </div>
           <div><label style="margin-bottom:8px">¿Cuándo se genera el vídeo?</label>
             <div class="seg" id="se-mode">
-              <label><input type="radio" name="se-mode" value="eve"><svg class="i"><use href="#i-moon"/></svg>La víspera, al salir los precios</label>
+              <label><input type="radio" name="se-mode" value="eve"><svg class="i"><use href="#i-moon"/></svg>La víspera (día anterior)</label>
               <label><input type="radio" name="se-mode" value="same_day"><svg class="i"><use href="#i-clock"/></svg>El mismo día, antes de publicar</label>
             </div></div>
           <div class="field-row">
-            <label data-mode-field="eve">Generar la víspera a las <span class="hint">20:30 o más tarde</span><input type="time" id="se-prep-time"></label>
-            <label data-mode-field="same_day">Preparar con antelación <span class="hint">minutos</span><input type="number" id="se-prepare" min="5" max="360"></label>
+            <label data-mode-field="eve">Generar la víspera a las <span class="hint">HH:MM del día anterior</span><input type="time" id="se-prep-time"></label>
+            <label data-mode-field="same_day">Preparar con antelación <span class="hint">minutos (5–360)</span><input type="number" id="se-prepare" min="5" max="360"></label>
           </div>
           <p class="muted small" id="se-time-hint"></p>
           <div><label style="margin-bottom:8px">Días</label>
@@ -202,7 +201,7 @@
 
       <div class="pane" data-pane="guion">
         <div class="card stack">
-          <div class="card-head" style="margin:0"><div><h3>Guion de la locución</h3><p class="muted small">Cinco frases, en este orden. Haz clic en una variable para insertarla donde estés escribiendo. La hora más barata y la más cara se calculan solo con las horas que quedan desde la publicación: nunca anuncia una hora ya pasada.</p></div></div>
+          <div class="card-head" style="margin:0"><div><h3>Guion de la locución</h3><p class="muted small">Cinco bloques en orden para tu generador externo. Pulsa una variable para insertarla en el campo activo.</p></div></div>
           <div class="chips" id="se-vars-script"></div>
           <div id="se-script"></div>
         </div>
@@ -211,7 +210,7 @@
           <label>Título de YouTube <span class="counter" data-count="se-title-tpl" data-max="100"></span><input id="se-title-tpl" maxlength="100" data-c="title_template"></label>
           <label>Descripción de YouTube<textarea id="se-desc-tpl" rows="6" data-c="description_template"></textarea></label>
           <label>Texto para TikTok, Instagram y Facebook <span class="counter" data-count="se-social-tpl" data-max="2200"></span><textarea id="se-social-tpl" rows="3" data-c="social_template"></textarea></label>
-          <label>Hashtags <span class="hint">los 3 primeros salen encima del título en YouTube</span><input data-c="hashtags" placeholder="#PrecioDeLaLuz #Ahorro"></label>
+          <label>Hashtags <span class="hint">los 3 primeros salen encima del título en YouTube</span><input data-c="hashtags" placeholder="#Shorts #Diario"></label>
           <label>En TikTok e Instagram, <code>{link}</code> se cambia por <span class="hint">sus enlaces en el texto no se pueden pulsar</span><input data-c="profile_link_text" maxlength="120"></label>
           <div class="chips" id="se-vars-text"></div>
           <p class="faint small"><code>{link}</code> = enlace configurado en Ajustes → Publicación (si es Google Play, añade seguimiento UTM por plataforma y país).</p>
@@ -249,7 +248,7 @@
         <div class="ph-tabs"><button class="on" data-ph="script">Guion</button><button data-ph="video">Último vídeo</button><button data-ph="social">Texto</button></div>
         <div class="ph-script" id="ph-script"></div>
       </div></div>
-      <p class="preview-note" id="ph-note">Ejemplo con precios ficticios</p>
+      <p class="preview-note" id="ph-note">Vista previa con datos de ejemplo</p>
     </div>
   </div>
 </section>
@@ -359,7 +358,7 @@
     </nav>
     <div>
       <div class="pane on" data-set="plataformas">
-        <p class="muted small">Las credenciales solo se guardan en este ordenador (<code>data/autoshorts.db</code>).</p>
+        <div class="msg ok small" style="margin-bottom:4px"><svg class="i"><use href="#i-check"/></svg><div class="msg-body">Los secretos OAuth y tokens se cifran en reposo con Fernet antes de guardarse en <code>data/autoshorts.db</code> (directorio <code>0700</code>, archivos sensibles <code>0600</code>).</div></div>
         <div class="card cred"><div class="c-head"><span class="pf lg youtube"><svg><use href="#p-youtube"/></svg></span><div class="grow"><h2>YouTube</h2><span class="muted small">Google Cloud · YouTube Data API v3</span></div><span class="badge" data-cred="youtube"></span></div>
           <div class="field-row"><label>Client ID<input data-s="youtube_client_id"></label><label>Client secret<input data-s="youtube_client_secret" type="password"></label></div>
           <label>URI de redirección autorizada<div class="copy-field"><code id="yt-redirect"></code><button class="sm icon" data-copy="yt-redirect"><svg class="i"><use href="#i-copy"/></svg></button></div></label>
@@ -426,6 +425,7 @@
 
       <div class="pane" data-set="sistema">
         <div class="card stack">
+          <div class="msg ok small" id="secrets-status"><svg class="i"><use href="#i-check"/></svg><div class="msg-body">Comprobando cifrado de secretos…</div></div>
           <label>Borrar el vídeo local X días después de publicarse <span class="hint">0 = nunca</span><input data-s="delete_after_days" type="number" min="0" style="max-width:140px"></label>
           <label>URL local <span class="hint">no cambiar salvo que cambies el puerto</span><input data-s="public_url"></label>
           <p class="muted small" id="disk"></p>
@@ -462,14 +462,14 @@
   <details class="small" style="margin-top:14px"><summary>¿Acabaste en otra página con <code>?code=</code> en la dirección? Pégala aquí</summary>
     <div class="row" style="margin-top:10px"><select id="paste-plat" style="width:auto"><option value="tiktok">TikTok</option><option value="meta">Instagram / Facebook</option></select>
       <input id="paste-url" class="grow" placeholder="https://…?code=…&state=…"><button id="paste-btn">Conectar</button></div></details>
-  <div class="d-actions"><button onclick="this.closest('dialog').close()">Cerrar</button></div>
+  <div class="d-actions"><button type="button" data-close-dialog>Cerrar</button></div>
 </dialog>
 
 <!-- Kit de perfil -->
 <dialog id="profile-kit">
   <h2 id="pk-title">Perfil y enlaces</h2><p class="d-sub" id="pk-sub"></p>
   <div class="stack" id="pk-body"></div>
-  <div class="d-actions"><button onclick="this.closest('dialog').close()">Cerrar</button></div>
+  <div class="d-actions"><button type="button" data-close-dialog>Cerrar</button></div>
 </dialog>
 
 <!-- Nueva automatización -->
@@ -485,6 +485,6 @@
 </dialog>
 
 <div id="toast" role="status" aria-live="polite"></div>
-<script src="/static/app.js?v=12"></script>
+<script src="/static/app.js?v=14"></script>
 </body>
 </html>

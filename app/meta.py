@@ -8,7 +8,7 @@ import re
 import time
 from urllib.parse import parse_qs, urlencode, urlparse
 
-from . import db
+from . import db, secrets as app_secrets
 from .common import AuthError, PermanentError, TIMEOUT, session
 
 SCOPES = ",".join([
@@ -20,7 +20,8 @@ RETRY_CODES = {1, 2, 4, 17, 32, 341, 613, 80001}  # temporales y límites de uso
 
 
 def version():
-    return db.setting("meta_graph_version").strip() or "v26.0"
+    val = db.setting("meta_graph_version").strip() or "v26.0"
+    return val if re.fullmatch(r"v\d+\.\d+", val) else "v26.0"
 
 
 def graph(path=""):
@@ -55,13 +56,14 @@ def check(resp, what):
         if resp.status_code >= 500:
             raise RuntimeError(f"{what}: HTTP {resp.status_code}")
         if resp.status_code >= 400:
-            raise PermanentError(f"{what}: HTTP {resp.status_code} {resp.text[:300]}")
+            raise PermanentError(f"{what}: HTTP {resp.status_code} {app_secrets.redact(resp.text[:300])}")
         return {}
     err = body.get("error") if isinstance(body, dict) else None
     if not err and resp.status_code < 400:
         return body
     err = err or {}
-    code, msg = err.get("code"), f"{what}: {err.get('message') or resp.text[:300]} (código {err.get('code')})"
+    raw_msg = err.get("message") or resp.text[:300]
+    code, msg = err.get("code"), f"{what}: {app_secrets.redact(raw_msg)} (código {err.get('code')})"
     if code in AUTH_CODES or resp.status_code == 401 or err.get("type") == "OAuthException" and code == 190:
         raise AuthError(msg)
     if code in RETRY_CODES or resp.status_code >= 500 or err.get("is_transient"):
@@ -81,6 +83,8 @@ def post(path, token, what, **data):
 
 def rupload(url, token, path, offset, progress, what):
     """Sube el archivo a rupload.facebook.com desde `offset` (Reels de Facebook e Instagram)."""
+    if urlparse(url).scheme != "https":
+        raise PermanentError(f"{what}: URL de subida insegura")
     size = os.path.getsize(path)
 
     def body():

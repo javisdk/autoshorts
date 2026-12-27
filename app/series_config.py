@@ -14,16 +14,16 @@ ROOT = Path(__file__).resolve().parents[1]
 REFERENCE_DIR = Path(os.environ.get("AUTOSHORTS_VOICE_DIR", db.DATA_DIR / "voices"))
 YOUTUBE_CATEGORIES = {"10", "17", "20", "22", "23", "24", "26", "27", "28"}
 TEMPLATE_FIELDS = {
-    "date", "date_long", "country", "min_time", "max_time", "min_price", "max_price",
-    "discount", "comparison", "source", "hashtags", "min_time_speech", "min_cents",
-    "max_cents", "discount_clause", "comparison_script", "weekday", "min_hours", "max_hours", "link",
-    "from_time",
+    "date", "date_long", "weekday", "country", "language", "topic",
+    "headline", "summary", "detail", "cta", "link", "source", "hashtags",
+    "publish_time",
 }
-TEMPLATE_KEYS = ("hook_template", "minimum_template", "comparison_template", "product_template", "cta_template",
-                 "title_template", "description_template", "social_template")
+TEMPLATE_KEYS = (
+    "hook_template", "minimum_template", "comparison_template", "product_template",
+    "cta_template", "title_template", "description_template", "social_template",
+)
 
-# Catálogo de países e idiomas disponibles para el planificador. `VIDEO_READY`: combinaciones con generador activo.
-# Qwen3-TTS locuta es, en, de, fr, it, pt, ko (entre otros); el resto necesitará otra voz.
+# Catálogo de países e idiomas disponibles para el planificador de series diarias.
 COUNTRIES = {
     "ES": ("España", "🇪🇸", "Europe/Madrid", ["es"]),
     "PT": ("Portugal", "🇵🇹", "Europe/Lisbon", ["pt"]),
@@ -35,6 +35,9 @@ COUNTRIES = {
     "NL": ("Países Bajos", "🇳🇱", "Europe/Amsterdam", ["nl"]),
     "IE": ("Irlanda", "🇮🇪", "Europe/Dublin", ["en"]),
     "GB": ("Reino Unido", "🇬🇧", "Europe/London", ["en"]),
+    "US": ("Estados Unidos", "🇺🇸", "America/New_York", ["en"]),
+    "MX": ("México", "🇲🇽", "America/Mexico_City", ["es"]),
+    "AR": ("Argentina", "🇦🇷", "America/Argentina/Buenos_Aires", ["es"]),
     "DK": ("Dinamarca", "🇩🇰", "Europe/Copenhagen", ["da"]),
     "CZ": ("Chequia", "🇨🇿", "Europe/Prague", ["cs"]),
     "PL": ("Polonia", "🇵🇱", "Europe/Warsaw", ["pl"]),
@@ -45,19 +48,17 @@ COUNTRIES = {
     "KR": ("Corea del Sur", "🇰🇷", "Asia/Seoul", ["ko"]),
     "NZ": ("Nueva Zelanda", "🇳🇿", "Pacific/Auckland", ["en"]),
 }
-LANGUAGES = {"es": "Español", "pt": "Portugués", "fr": "Francés", "de": "Alemán", "it": "Italiano", "nl": "Neerlandés",
-             "en": "Inglés", "da": "Danés", "cs": "Checo", "pl": "Polaco", "ro": "Rumano", "hu": "Húngaro",
-             "sl": "Esloveno", "ko": "Coreano"}
-QWEN_LANGUAGES = {"es", "en", "de", "fr", "it", "pt", "ko"}
-VIDEO_READY = {("ES", "es")}  # combinaciones país+idioma que el renderizador ya genera
+LANGUAGES = {
+    "es": "Español", "pt": "Portugués", "fr": "Francés", "de": "Alemán", "it": "Italiano",
+    "nl": "Neerlandés", "en": "Inglés", "da": "Danés", "cs": "Checo", "pl": "Polaco",
+    "ro": "Rumano", "hu": "Húngaro", "sl": "Esloveno", "ko": "Coreano",
+}
 
-# Contenido editable de una serie (guion, textos, voz y montaje) con sus valores por defecto.
+# Contenido editable de una serie (guion, textos, voz y ajustes) con sus valores por defecto.
 CONTENT_DEFAULTS = {k[len("series_default_"):]: v for k, v in db.DEFAULTS.items()
                     if k.startswith("series_default_") and k not in db.LEGACY_SERIES_KEYS}
 CONTENT_DEFAULTS["profile_link_text"] = "Enlace en el perfil"
-CONTENT_DEFAULTS["social_template"] = (
-    "Precio de la luz hoy {weekday} {date}: lo más barato, de {min_hours} ({min_price} €/kWh); lo más caro, de "
-    "{max_hours} ({max_price} €/kWh). Guárdalo para aprovechar la hora más barata. {hashtags}")
+CONTENT_DEFAULTS["social_template"] = "{topic} ({weekday} {date}): {summary} {hashtags}"
 NUMERIC = {
     "enhance_nfe": (1, 128, int), "enhance_chunk_seconds": (5, 60, int), "music_volume": (0, 0.6, float),
     "voice_intro_delay": (0, 2, float), "line_gap_seconds": (0, 1, float), "comparison_min_seconds": (0.5, 8, float),
@@ -69,10 +70,9 @@ NUMERIC = {
 
 def catalog() -> dict:
     return {
-        "countries": [{"code": c, "name": n, "flag": f, "timezone": tz, "languages": langs,
-                       "video_ready": [lang for lang in langs if (c, lang) in VIDEO_READY]}
+        "countries": [{"code": c, "name": n, "flag": f, "timezone": tz, "languages": langs}
                       for c, (n, f, tz, langs) in COUNTRIES.items()],
-        "languages": [{"code": c, "name": n, "voice": c in QWEN_LANGUAGES} for c, n in LANGUAGES.items()],
+        "languages": [{"code": c, "name": n} for c, n in LANGUAGES.items()],
         "content_defaults": CONTENT_DEFAULTS,
     }
 
@@ -94,7 +94,6 @@ def series_row(row: dict) -> dict:
     out["account_ids"] = db.loads(row["account_ids"], [])
     out["options"] = db.loads(row["options"])
     out["content"] = CONTENT_DEFAULTS | db.loads(row["content"])
-    out["video_ready"] = (row["country"], row["language"]) in VIDEO_READY
     return out
 
 
@@ -121,7 +120,7 @@ def validate_series(body: dict, current: dict | None = None) -> dict:
     ZoneInfo(timezone)  # lanza si no existe
     out |= {"country": country, "language": language, "timezone": timezone}
 
-    publish_time = str(body.get("publish_time", cur.get("publish_time", "19:00")))
+    publish_time = str(body.get("publish_time", cur.get("publish_time", "09:00")))
     datetime.strptime(publish_time, "%H:%M")
     prepare = int(body.get("prepare_minutes", cur.get("prepare_minutes", 30)))
     if not 5 <= prepare <= 360:
@@ -131,14 +130,12 @@ def validate_series(body: dict, current: dict | None = None) -> dict:
     if not days or any(d < 0 or d > 6 for d in days):
         raise ValueError("Elige al menos un día válido de la semana.")
     out |= {"publish_time": publish_time, "prepare_minutes": prepare, "weekdays": ",".join(map(str, days))}
+
     mode = str(body.get("prepare_mode", cur.get("prepare_mode") or "same_day"))
     if mode not in {"same_day", "eve"}:
         raise ValueError("Modo de preparación no válido.")
     prepare_time = str(body.get("prepare_time", cur.get("prepare_time") or "21:00"))
-    eve_clock = datetime.strptime(prepare_time, "%H:%M").time()
-    if mode == "eve" and country == "ES" and eve_clock < datetime.strptime("20:30", "%H:%M").time():
-        raise ValueError("Red Eléctrica publica los precios del día siguiente hacia las 20:15: "
-                         "genera la víspera a las 20:30 o más tarde.")
+    datetime.strptime(prepare_time, "%H:%M")
     out |= {"prepare_mode": mode, "prepare_time": prepare_time}
 
     ids = body.get("account_ids", cur.get("account_ids", []))
@@ -152,9 +149,6 @@ def validate_series(body: dict, current: dict | None = None) -> dict:
     enabled = _flag(body.get("enabled", cur.get("enabled", 0)))
     if enabled and not ids:
         raise ValueError("Elige al menos una cuenta antes de activar la automatización.")
-    if enabled and (country, language) not in VIDEO_READY:
-        raise ValueError(f"El generador de vídeo todavía no tiene precios ni locución para {COUNTRIES[country][0]} "
-                         f"en {LANGUAGES[language].lower()}. Puedes dejarla preparada y activarla cuando esté.")
     out["enabled"] = int(enabled)
 
     opts = {**cur.get("options", {}), **(body.get("options") or {})}

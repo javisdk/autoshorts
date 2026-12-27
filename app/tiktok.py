@@ -7,7 +7,7 @@ import os
 import time
 from urllib.parse import parse_qs, urlencode, urlparse
 
-from . import db
+from . import db, secrets as app_secrets
 from .common import AuthError, PermanentError, TIMEOUT, raise_for, session
 
 AUTH_URL = "https://www.tiktok.com/v2/auth/authorize/"
@@ -49,7 +49,8 @@ def _check(resp, what):
     code = err.get("code", "ok") if isinstance(err, dict) else err
     if code in ("ok", "", None) and resp.status_code < 400:
         return body.get("data", body)
-    msg = f"{what}: {code} {err.get('message', '') if isinstance(err, dict) else body.get('error_description', '')}"
+    raw_msg = err.get('message', '') if isinstance(err, dict) else body.get('error_description', '')
+    msg = f"{what}: {code} {app_secrets.redact(raw_msg)}"
     if code in AUTH_CODES or resp.status_code == 401 or code == "invalid_grant":
         raise AuthError(msg)
     if code in RETRY_CODES or resp.status_code >= 500:
@@ -183,6 +184,9 @@ def upload(acc, post, target, progress):
             else:
                 raise
 
+    upload_url = data["upload_url"]
+    if urlparse(upload_url).scheme != "https":
+        raise PermanentError("TikTok devolvió una URL de subida no HTTPS")
     s = session()
     with open(path, "rb") as f:
         for i in range(count):
@@ -190,7 +194,7 @@ def upload(acc, post, target, progress):
             end = size - 1 if i == count - 1 else start + chunk - 1
             f.seek(start)
             body = f.read(end - start + 1)
-            r = s.put(data["upload_url"], data=body, timeout=TIMEOUT, headers={
+            r = s.put(upload_url, data=body, timeout=TIMEOUT, headers={
                 "Content-Type": _mime(path), "Content-Length": str(len(body)),
                 "Content-Range": f"bytes {start}-{end}/{size}"})
             raise_for(r, f"subida TikTok trozo {i + 1}/{count}")

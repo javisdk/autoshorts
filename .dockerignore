@@ -10,6 +10,8 @@ data/
 *.db
 *.db-shm
 *.db-wal
+*.key
+.secret.key
 *.log
 *.md
 !THIRD_PARTY_NOTICES.md

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="150" height="38" viewBox="0 0 150 38" role="img" aria-label="Quick Start">
+  <rect x="0.75" y="0.75" width="148.5" height="36.5" rx="9" fill="#ffd34d" stroke="#f5c430" stroke-width="1.5"/>
+  <path d="M24 11 16 21h6l-1.5 6 8.5-10h-6z" fill="#1b1600"/>
+  <text x="38" y="24" fill="#1b1600" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13.5" font-weight="700" letter-spacing="-0.1">Quick Start</text>
+</svg>

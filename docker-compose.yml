@@ -3,12 +3,17 @@ services:
     build: .
     image: autoshorts:local
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
       - "127.0.0.1:${AUTOSHORTS_PORT:-8790}:8790"
     environment:
       AUTOSHORTS_HOST: "0.0.0.0"
       AUTOSHORTS_PORT: "8790"
       AUTOSHORTS_DATA: "/data"
+      AUTOSHORTS_MASTER_KEY: "${AUTOSHORTS_MASTER_KEY:-}"
       AUTOSHORTS_PUBLIC_URL: "${AUTOSHORTS_PUBLIC_URL:-http://localhost:8790}"
       AUTOSHORTS_ALLOWED_HOSTS: "${AUTOSHORTS_ALLOWED_HOSTS:-}"
       AUTOSHORTS_APP_LINK: "${AUTOSHORTS_APP_LINK:-}"

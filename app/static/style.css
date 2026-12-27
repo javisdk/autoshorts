@@ -397,3 +397,14 @@ dialog .d-actions { display: flex; gap: 8px; justify-content: flex-end; margin-t
 .thumb-strip button img { display: block; height: 120px; width: auto; min-width: 68px; max-width: 220px; object-fit: contain; }
 .thumb-strip button span { position: absolute; left: 4px; bottom: 4px; font-size: 11px; padding: 1px 6px; border-radius: 6px; background: rgba(0,0,0,.7); color: #fff; }
 .thumb-strip button.on { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+/* ---------- guía de primer arranque ---------- */
+.onboarding { margin-bottom: 16px; display: grid; gap: 14px; }
+.onboard-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+.onboard-step { display: flex; gap: 11px; align-items: flex-start; padding: 12px; border-radius: 12px; background: var(--bg2); border: 1px solid var(--line); text-decoration: none; transition: border-color .15s; }
+.onboard-step:hover { border-color: var(--accent); }
+.onboard-step .o-num { width: 26px; height: 26px; border-radius: 8px; flex: none; display: grid; place-items: center; font-size: 12px; font-weight: 700; background: var(--panel); border: 1px solid var(--line2); color: var(--muted); }
+.onboard-step.done .o-num { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+.onboard-step b { display: block; font-size: 13.5px; color: var(--text); }
+.onboard-step span { font-size: 12px; color: var(--muted); }
+.btn.loading, button.loading { opacity: .7; cursor: wait; }

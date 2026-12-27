@@ -12,6 +12,7 @@ data/
 *.sqlite*
 *.pem
 *.key
+.secret.key
 *.log
 *.mp4
 *.m4v

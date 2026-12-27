@@ -1,4 +1,4 @@
-"""Hilo único que publica la cola. Todo el estado vive en SQLite, así que un corte de luz o
+"""Hilo único que publica la cola. Todo el estado vive en SQLite, así que un corte o
 reinicio no pierde nada: al arrancar, lo que estaba 'running' vuelve a 'pending' y la subida
 de YouTube se reanuda donde se quedó."""
 import json
@@ -192,9 +192,10 @@ def maintenance():
         for p in db.q("""SELECT p.id, p.video_path FROM posts p WHERE p.scheduled_at < ?
                          AND NOT EXISTS (SELECT 1 FROM targets t WHERE t.post_id=p.id
                                          AND t.status NOT IN ('done','cancelled'))""", (now - days * 86400,)):
-            if os.path.exists(p["video_path"]):
-                os.remove(p["video_path"])
-                db.log("info", f"Borrado vídeo local ya publicado: {p['video_path']}", p["id"])
+            safe_path = db.safe_child_path(db.VIDEOS_DIR, p["video_path"])
+            if safe_path and safe_path.is_file():
+                safe_path.unlink()
+                db.log("info", f"Borrado vídeo local ya publicado: {safe_path.name}", p["id"])
 
 
 def check_youtube_published(now=None):

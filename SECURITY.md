@@ -11,15 +11,30 @@ to the repository maintainer.
 - **Local binding by default:** When run directly (`python -m app`), the server binds to `127.0.0.1`
   on port `8790`. Inside Docker, the container listens on `0.0.0.0:8790` and `docker-compose.yml`
   publishes it only on `127.0.0.1:8790` on the host.
-- **Host & CSRF middleware:** Requests with unexpected `Host` headers are rejected (HTTP 403), and
-  all non-GET/HEAD requests must include the `x-autoshorts: 1` header.
-- **Credential storage:** OAuth client IDs, client secrets, access tokens, and refresh tokens are
-  stored in `data/autoshorts.db` (directory mode `0700`, backup files mode `0600`). Do not commit
-  `data/` or `.env` files, and note that SQLite contents are **not** encrypted at rest.
+- **Host & CSRF middleware:** Requests with unexpected `Host` headers (parsed properly for IPv4,
+  hostnames, and IPv6 literals) are rejected with HTTP `403`, and all non-GET/HEAD requests must
+  include the `x-autoshorts: 1` header.
+- **Encryption at rest (`app/secrets.py`):** OAuth client secrets (`youtube_client_secret`,
+  `tiktok_client_secret`, `meta_app_secret`) and account tokens (`access_token`, `refresh_token`)
+  are encrypted with authenticated Fernet encryption (`AES-128-CBC` + `HMAC-SHA256`, stored with
+  the `enc:v1:` prefix) before writing to `data/autoshorts.db`.
+  - Key source priority: `AUTOSHORTS_MASTER_KEY` environment variable (valid Fernet key or
+    passphrase stretched via SHA-256), or an auto-generated key stored at
+    `<AUTOSHORTS_DATA>/.secret.key`.
+  - Existing legacy plaintext rows in SQLite are automatically encrypted on startup.
+  - Decryption failures (e.g., wrong master key or missing key file) fail clearly without leaking
+    key material or plaintext.
+- **Strict file & directory permissions:** On startup, after secret updates, and after creating
+  backups, AutoShorts enforces mode `0700` on `data/`, `data/videos/`, and `data/backups/`, and
+  mode `0600` on `autoshorts.db` (plus `-wal`/`-shm` when present), `.secret.key`, and all backup
+  files in `data/backups/`.
+- **No plaintext exposure in API or logs:** `/api/state` masks all secret fields and never returns
+  account tokens; `db.log()` and HTTP error helpers redact `enc:v1:` tokens, `Bearer` headers, and
+  common secret/token key-value patterns.
 - **No built-in user login:** AutoShorts is designed for single-user local or private-network use.
   Do not expose it directly to the public internet without adding authentication and TLS in front
   of it.
-- **Masked secrets in API:** `/api/state` masks `youtube_client_secret`, `tiktok_client_secret`,
-  and `meta_app_secret` when returning settings to the browser.
 - **Opt-in DNS fallback:** The DNS-over-HTTPS fallback (`app/netfix.py`, contacting `1.1.1.1` /
   `8.8.8.8`) is disabled by default and only runs if `AUTOSHORTS_DNS_FALLBACK=1` is set.
+- **Key backup warning:** If you lose `AUTOSHORTS_MASTER_KEY` or `data/.secret.key`, encrypted
+  credentials and tokens in `data/autoshorts.db` cannot be recovered and must be re-entered/reconnected.

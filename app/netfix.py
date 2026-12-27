@@ -1,12 +1,14 @@
-"""Respaldo de DNS: si el resolvedor del sistema falla (en este PC se cae a ratos durante horas), se resuelve
-el nombre por DNS sobre HTTPS contra 1.1.1.1 y 8.8.8.8, que se alcanzan por IP sin necesitar DNS.
-Solo actúa cuando el sistema falla; el certificado TLS del servicio final se sigue comprobando igual."""
+"""Respaldo opcional de DNS: si el resolvedor del sistema falla, se resuelve el nombre por DNS sobre HTTPS
+contra 1.1.1.1 y 8.8.8.8, accesibles por IP. Solo actúa cuando el sistema falla y con AUTOSHORTS_DNS_FALLBACK=1;
+el certificado TLS del servicio final se sigue comprobando igual."""
+import ipaddress
 import json
 import socket
 import ssl
 import threading
 import time
 import urllib.request
+from urllib.parse import quote
 
 _original = socket.getaddrinfo
 _cache = {}  # host -> (caduca, [ips])
@@ -15,15 +17,23 @@ PROVIDERS = ("https://1.1.1.1/dns-query?name={}&type={}", "https://8.8.8.8/resol
 
 
 def _doh(host):
+    encoded = quote(host, safe="")
     ips = []
     for qtype in ("A", "AAAA"):
         for url in PROVIDERS:
             try:
-                req = urllib.request.Request(url.format(host, qtype), headers={"Accept": "application/dns-json"})
+                req = urllib.request.Request(url.format(encoded, qtype), headers={"Accept": "application/dns-json"})
                 # Llamada por IP: no pasa por getaddrinfo con nombre, así que no hay recursión.
                 with urllib.request.urlopen(req, timeout=8, context=ssl.create_default_context()) as r:
                     data = json.load(r)
-                ips += [a["data"] for a in data.get("Answer", []) if a.get("type") in (1, 28)]
+                for ans in data.get("Answer", []):
+                    if ans.get("type") in (1, 28):
+                        raw_ip = str(ans.get("data", "")).strip()
+                        try:
+                            ipaddress.ip_address(raw_ip)
+                        except ValueError:
+                            continue
+                        ips.append(raw_ip)
                 break
             except Exception:
                 continue
@@ -34,7 +44,8 @@ def _getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
     try:
         return _original(host, port, family, type, proto, flags)
     except socket.gaierror:
-        if not isinstance(host, str) or not host or host.replace(".", "").isdigit() or ":" in host:
+        if (not isinstance(host, str) or not host or any(c.isspace() or ord(c) < 32 for c in host)
+                or host.replace(".", "").isdigit() or ":" in host):
             raise
         with _lock:
             hit = _cache.get(host)
