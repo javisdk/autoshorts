@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AutoShorts</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='9' fill='%23ffd34d'/><path d='M18 5 9 18h6l-2 9 9-13h-6z' fill='%231b1600'/></svg>">
+<link rel="stylesheet" href="/static/style.css?v=6">
+<script>try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = JSON.parse(t); } catch {}</script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></symbol>
+  <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4m0 0-5 5m5-5 5 5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></symbol>
+  <symbol id="i-cal" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M16 4a4 4 0 0 1 0 8m6 9a7 7 0 0 0-4-6.3"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16m0 5v-5h5M3 12a9 9 0 0 1 15.5-6.2L21 8m0-5v5h-5"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13M9 7V4h6v3"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16zM14 6l4 4"/></symbol>
+  <symbol id="i-ext" viewBox="0 0 24 24"><path d="M14 4h6v6m0-6-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
+  <symbol id="i-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4v16l13-8z"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
+  <symbol id="i-film" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M5 7h14M5 17h14"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10z"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></symbol>
+  <symbol id="i-text" viewBox="0 0 24 24"><path d="M4 6V4h16v2M12 4v16m-4 0h8"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1m2 5a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1"/></symbol>
+  <!-- glifos de plataforma (relleno) -->
+  <symbol id="p-youtube" viewBox="0 0 24 24"><path d="M8 5.5v13l11-6.5z"/></symbol>
+  <symbol id="p-tiktok" viewBox="0 0 24 24"><path d="M14 3h3a5 5 0 0 0 4 4v3a8 8 0 0 1-4-1.2V15a6 6 0 1 1-6-6v3.2A2.8 2.8 0 1 0 14 15z"/></symbol>
+  <symbol id="p-instagram" viewBox="0 0 24 24"><path d="M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1-5 5H7a5 5 0 0 1-5-5V7a5 5 0 0 1 5-5zm0 2a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3V7a3 3 0 0 0-3-3zm5 3.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9zm0 2a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM17.3 5.4a1.3 1.3 0 1 1 0 2.6 1.3 1.3 0 0 1 0-2.6z"/></symbol>
+  <symbol id="p-facebook" viewBox="0 0 24 24"><path d="M14 8V6.2c0-.8.2-1.2 1.4-1.2H17V2h-2.6C11.3 2 10 3.6 10 6v2H7.5v3H10v11h4V11h2.8l.4-3z"/></symbol>
+</svg>
+
+<div class="app">
+  <aside class="side">
+    <a class="brand" href="#panel"><span class="mark"><svg class="i"><use href="#i-zap"/></svg></span>AutoShorts</a>
+    <nav class="nav" id="nav">
+      <a href="#panel"><svg class="i"><use href="#i-home"/></svg>Panel</a>
+      <a href="#auto"><svg class="i"><use href="#i-zap"/></svg>Automatizaciones<span class="count" id="n-auto"></span></a>
+      <a href="#publicar"><svg class="i"><use href="#i-upload"/></svg>Publicar</a>
+      <a href="#programacion"><svg class="i"><use href="#i-cal"/></svg>Programación<span class="count" id="n-pending"></span></a>
+      <a href="#historial" class="more-only"><svg class="i"><use href="#i-clock"/></svg>Historial<span class="count err" id="n-errors"></span></a>
+      <a href="#cuentas"><svg class="i"><use href="#i-users"/></svg>Cuentas<span class="count err" id="n-reauth"></span></a>
+      <a href="#ajustes"><svg class="i"><use href="#i-gear"/></svg>Ajustes</a>
+    </nav>
+    <div class="side-foot">
+      <button class="ghost sm" id="theme-btn" title="Cambiar tema"><svg class="i"><use href="#i-moon"/></svg><span>Tema</span></button>
+      <div class="worker" id="worker"><span class="dot"></span><span class="w-text">Conectando…</span></div>
+    </div>
+  </aside>
+
+  <div>
+    <div class="mobile-top"><a class="brand" href="#panel"><span class="mark"><svg class="i"><use href="#i-zap"/></svg></span>AutoShorts</a>
+      <a class="btn ghost icon" href="#historial" title="Historial"><svg class="i"><use href="#i-clock"/></svg></a>
+      <div class="worker" id="worker-m"><span class="dot"></span></div></div>
+    <main class="main">
+
+<!-- ================= PANEL ================= -->
+<section id="v-panel" class="view">
+  <div class="hello">
+    <div>
+      <p class="eyebrow" id="greet">Hola</p>
+      <h1 id="hello-title">Tus Shorts salen solos.</h1>
+      <p class="sub" id="hello-sub">Automatiza un vídeo diario por país e idioma y repártelo en YouTube, TikTok, Instagram y Facebook.</p>
+      <div class="actions">
+        <a class="btn primary" href="#publicar"><svg class="i"><use href="#i-upload"/></svg>Publicar vídeo</a>
+        <a class="btn" href="#auto"><svg class="i"><use href="#i-zap"/></svg>Automatizaciones</a>
+      </div>
+    </div>
+    <label class="quick-drop" id="quick-drop">
+      <input type="file" id="quick-files" accept="video/*" multiple hidden>
+      <div><div class="em-icon"><svg class="i"><use href="#i-upload"/></svg></div><b>Suelta tus vídeos</b><div class="small">o haz clic · MP4, MOV, WEBM</div></div>
+    </label>
+  </div>
+
+  <div class="attention" id="attention"></div>
+
+  <div class="kpis">
+    <a class="kpi" href="#programacion"><span class="k-label"><svg class="i"><use href="#i-cal"/></svg>En cola</span><b id="k-pending">–</b><span class="k-sub" id="k-next">Nada programado</span></a>
+    <a class="kpi" href="#historial"><span class="k-label"><svg class="i"><use href="#i-check"/></svg>Publicados · 7 días</span><b id="k-done">–</b><span class="k-sub">en todas las cuentas</span></a>
+    <a class="kpi" href="#cuentas"><span class="k-label"><svg class="i"><use href="#i-users"/></svg>Cuentas activas</span><b id="k-accs">–</b><span class="k-sub" id="k-accs-sub"></span></a>
+    <a class="kpi" href="#historial"><span class="k-label"><svg class="i"><use href="#i-alert"/></svg>Errores</span><b id="k-errors">–</b><span class="k-sub" id="k-errors-sub">todo en orden</span></a>
+  </div>
+
+  <div class="grid dash">
+    <div class="card">
+      <div class="card-head"><h2>Próximas publicaciones</h2><a class="link" href="#programacion">Ver todo →</a></div>
+      <div id="home-upcoming" class="timeline"></div>
+    </div>
+    <div class="stack">
+      <div class="card">
+        <div class="card-head"><h2>Automatizaciones</h2><a class="link" href="#auto">Gestionar →</a></div>
+        <div id="home-series"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Actividad</h2><a class="link" href="#ajustes/registro">Registro →</a></div>
+        <ul id="home-activity" class="activity"></ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= AUTOMATIZACIONES (lista) ================= -->
+<section id="v-auto" class="view">
+  <div class="page-head">
+    <div><h1>Automatizaciones</h1><p class="sub">Cada automatización genera el Short del día para un país y un idioma y lo publica en las cuentas que elijas. Crea una por país, o una sola que reparta en varias plataformas.</p></div>
+    <div class="actions"><button class="primary" id="new-series"><svg class="i"><use href="#i-plus"/></svg>Nueva automatización</button></div>
+  </div>
+  <div class="grid cards" id="series-list"></div>
+</section>
+
+<!-- ================= AUTOMATIZACIÓN (editor) ================= -->
+<section id="v-serie" class="view">
+  <div class="page-head">
+    <div><a class="btn ghost sm" href="#auto"><svg class="i"><use href="#i-left"/></svg>Automatizaciones</a>
+      <h1 style="margin-top:10px" id="se-title">Automatización</h1><p class="sub" id="se-sub"></p></div>
+    <div class="actions">
+      <span class="badge" id="se-status">Pausada</span>
+      <label class="switch"><input type="checkbox" id="se-enabled"><span class="track"></span><span>Activa</span></label>
+    </div>
+  </div>
+  <div id="se-message"></div>
+  <div class="editor">
+    <div>
+      <div class="tabs" id="se-tabs">
+        <button data-pane="general" class="on"><span class="step">1</span>País e idioma</button>
+        <button data-pane="destinos"><span class="step">2</span>Destinos</button>
+        <button data-pane="horario"><span class="step">3</span>Horario</button>
+        <button data-pane="guion"><span class="step">4</span>Guion y textos</button>
+        <button data-pane="voz"><span class="step">5</span>Voz y montaje</button>
+      </div>
+
+      <div class="pane on" data-pane="general">
+        <div class="card stack">
+          <label>Nombre<input id="se-name" maxlength="80" placeholder="Serie diaria · España"></label>
+          <div class="field-row">
+            <label>País<select id="se-country"></select></label>
+            <label>Idioma del vídeo<select id="se-language"></select></label>
+          </div>
+          <div id="se-ready"></div>
+        </div>
+        <div class="card"><div class="card-head"><h3>¿Una cuenta por país o una para todos?</h3></div>
+          <p class="muted small">Ninguna plataforma deja que una sola publicación muestre a cada persona los precios de su país en su idioma: el vídeo es el mismo para todos. Por eso cada país lleva su propia automatización. Lo que sí cambia por plataforma es si te compensa abrir una cuenta por país o publicar varios países en la misma.</p>
+          <div class="strategy" id="se-strategy" style="margin-top:12px"></div></div>
+      </div>
+
+      <div class="pane" data-pane="destinos">
+        <div class="card">
+          <div class="card-head"><div><h3>¿Dónde se publica?</h3><p class="muted small">Se sugieren primero las cuentas de este país y las globales.</p></div>
+            <div class="row" style="margin-left:auto"><button class="sm" id="se-pick-country">Elegir las del país</button><button class="sm ghost" id="se-pick-none">Ninguna</button></div></div>
+          <div id="se-accounts" class="acc-groups"></div>
+        </div>
+        <div class="card stack" id="se-platform-opts"></div>
+      </div>
+
+      <div class="pane" data-pane="horario">
+        <div class="card recommend" id="se-recommend">
+          <div class="row"><span class="rec-icon"><svg class="i"><use href="#i-zap"/></svg></span><div class="grow"><h3>Horario recomendado: se genera a las 07:30 y se publica a las 08:00</h3>
+            <p class="muted small">Cada Short se hace justo antes de salir, con los precios del día que empieza.</p></div>
+            <button class="primary sm" id="se-apply-rec">Aplicar</button></div>
+          <ul class="why small">
+            <li><b>Datos del día:</b> se genera a las 07:30 con los precios oficiales de Red Eléctrica para hoy (definitivos desde la víspera), y tarda unos 6 minutos.</li>
+            <li><b>Solo horas que quedan:</b> la hora más barata y la más cara se eligen entre las que aún no han pasado a las 08:00.</li>
+            <li><b>Útil cuando aún sirve:</b> las horas baratas suelen ser al mediodía o de noche; a las 08:00 todavía se pueden aprovechar.</li>
+            <li><b>Más alcance:</b> un Short se sigue repartiendo 24-48 h; saliendo temprano acumula vistas en el desayuno, la comida y la tarde.</li>
+            <li><b>Si el PC está apagado a las 07:30:</b> se genera al encenderlo y se publica en cuanto esté listo, hasta 4 h tarde.</li>
+          </ul>
+        </div>
+        <div class="card stack">
+          <div class="field-row">
+            <label>Hora de publicación<input type="time" id="se-time"></label>
+            <label>Zona horaria<select id="se-tz"></select></label>
+          </div>
+          <div><label style="margin-bottom:8px">¿Cuándo se genera el vídeo?</label>
+            <div class="seg" id="se-mode">
+              <label><input type="radio" name="se-mode" value="eve"><svg class="i"><use href="#i-moon"/></svg>La víspera, al salir los precios</label>
+              <label><input type="radio" name="se-mode" value="same_day"><svg class="i"><use href="#i-clock"/></svg>El mismo día, antes de publicar</label>
+            </div></div>
+          <div class="field-row">
+            <label data-mode-field="eve">Generar la víspera a las <span class="hint">20:30 o más tarde</span><input type="time" id="se-prep-time"></label>
+            <label data-mode-field="same_day">Preparar con antelación <span class="hint">minutos</span><input type="number" id="se-prepare" min="5" max="360"></label>
+          </div>
+          <p class="muted small" id="se-time-hint"></p>
+          <div><label style="margin-bottom:8px">Días</label>
+            <div class="day-pick" id="se-days"></div></div>
+        </div>
+      </div>
+
+      <div class="pane" data-pane="guion">
+        <div class="card stack">
+          <div class="card-head" style="margin:0"><div><h3>Guion de la locución</h3><p class="muted small">Cinco frases, en este orden. Haz clic en una variable para insertarla donde estés escribiendo. La hora más barata y la más cara se calculan solo con las horas que quedan desde la publicación: nunca anuncia una hora ya pasada.</p></div></div>
+          <div class="chips" id="se-vars-script"></div>
+          <div id="se-script"></div>
+        </div>
+        <div class="card stack">
+          <h3>Textos de las publicaciones</h3>
+          <label>Título de YouTube <span class="counter" data-count="se-title-tpl" data-max="100"></span><input id="se-title-tpl" maxlength="100" data-c="title_template"></label>
+          <label>Descripción de YouTube<textarea id="se-desc-tpl" rows="6" data-c="description_template"></textarea></label>
+          <label>Texto para TikTok, Instagram y Facebook <span class="counter" data-count="se-social-tpl" data-max="2200"></span><textarea id="se-social-tpl" rows="3" data-c="social_template"></textarea></label>
+          <label>Hashtags <span class="hint">los 3 primeros salen encima del título en YouTube</span><input data-c="hashtags" placeholder="#PrecioDeLaLuz #Ahorro"></label>
+          <label>En TikTok e Instagram, <code>{link}</code> se cambia por <span class="hint">sus enlaces en el texto no se pueden pulsar</span><input data-c="profile_link_text" maxlength="120"></label>
+          <div class="chips" id="se-vars-text"></div>
+          <p class="faint small"><code>{link}</code> = enlace configurado en Ajustes → Publicación (si es Google Play, añade seguimiento UTM por plataforma y país).</p>
+        </div>
+      </div>
+
+      <div class="pane" data-pane="voz">
+        <div class="card stack">
+          <h3>Voz</h3>
+          <label>Voz de referencia<select data-c="voice_reference" id="se-voice"></select></label>
+          <label>Transcripción de la referencia <span class="hint">vacío = la guardada con la voz</span><textarea data-c="voice_transcript" rows="3" id="se-transcript"></textarea></label>
+        </div>
+        <details class="card"><summary>Ajustes avanzados de audio y montaje</summary>
+          <div class="stack" style="margin-top:14px">
+            <div class="field-row"><label>Refinado de voz (NFE)<input type="number" min="1" max="128" data-c="enhance_nfe"></label><label>Bloques de proceso (s)<input type="number" min="5" max="60" data-c="enhance_chunk_seconds"></label><label>Volumen de música<input type="number" min="0" max="0.6" step="0.01" data-c="music_volume"></label></div>
+            <div class="field-row"><label>Pausa inicial (s)<input type="number" min="0" max="2" step="0.05" data-c="voice_intro_delay"></label><label>Pausa entre frases (s)<input type="number" min="0" max="1" step="0.05" data-c="line_gap_seconds"></label><label>Mín. comparación (s)<input type="number" min="0.5" max="8" step="0.1" data-c="comparison_min_seconds"></label></div>
+            <div class="field-row"><label>Transición a móviles (s)<input type="number" min="0" max="2" step="0.05" data-c="product_transition_gap"></label><label>Cola final (s)<input type="number" min="0" max="3" step="0.05" data-c="ending_hold_seconds"></label></div>
+            <h3>Qwen <span class="muted small">(vacío = predeterminado del modelo)</span></h3>
+            <div class="field-row"><label>Temperatura<input type="number" min="0.1" max="2" step="0.05" data-c="qwen_temperature"></label><label>Top P<input type="number" min="0.1" max="1" step="0.05" data-c="qwen_top_p"></label><label>Top K<input type="number" min="1" max="100" data-c="qwen_top_k"></label><label>Penalización repetición<input type="number" min="0.5" max="2" step="0.05" data-c="qwen_repetition_penalty"></label></div>
+          </div>
+        </details>
+      </div>
+
+      <div class="sticky-bar" id="se-bar">
+        <span class="dirty-dot"></span><span class="grow" id="se-bar-text">Sin cambios</span>
+        <button class="ghost danger sm" id="se-delete"><svg class="i"><use href="#i-trash"/></svg>Eliminar</button>
+        <button id="se-preview-btn"><svg class="i"><use href="#i-film"/></svg>Generar vista previa</button>
+        <button id="se-test-btn" title="Genera el vídeo de hoy y lo sube a YouTube en privado para revisarlo"><svg class="i"><use href="#i-send"/></svg>Probar en privado</button>
+        <button class="primary" id="se-save"><svg class="i"><use href="#i-check"/></svg>Guardar</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="phone"><div class="screen" id="se-phone">
+        <div class="ph-tabs"><button class="on" data-ph="script">Guion</button><button data-ph="video">Último vídeo</button><button data-ph="social">Texto</button></div>
+        <div class="ph-script" id="ph-script"></div>
+      </div></div>
+      <p class="preview-note" id="ph-note">Ejemplo con precios ficticios</p>
+    </div>
+  </div>
+</section>
+
+<!-- ================= PUBLICAR ================= -->
+<section id="v-publicar" class="view">
+  <div class="page-head"><div><h1>Publicar vídeo</h1><p class="sub">Sube uno o varios vídeos verticales y repártelos en tus cuentas, ahora o programados.</p></div></div>
+  <div class="flow" id="flow">
+    <div class="flow-step active" data-step="1"><div class="num">1</div><div class="card">
+      <div class="card-head"><div><h2>Vídeos</h2><p class="muted">Varios a la vez = cada uno a su propio hueco.</p></div></div>
+      <label class="drop" id="drop"><input type="file" id="files" accept="video/*" multiple hidden>
+        <div><svg class="i" style="width:28px;height:28px;color:var(--accent)"><use href="#i-upload"/></svg><b>Arrastra aquí tus vídeos</b><span class="small">o haz clic para elegir</span></div></label>
+      <div class="files" id="filelist"></div>
+    </div></div>
+
+    <div class="flow-step" data-step="2"><div class="num">2</div><div class="card">
+      <div class="card-head"><div><h2>Destinos</h2><p class="muted" id="pick-summary">Elige en qué cuentas se publica.</p></div>
+        <div class="row" style="margin-left:auto"><select id="pick-country" class="sm" style="width:auto"></select><button class="sm ghost" id="pick-none">Ninguna</button></div></div>
+      <div id="acc-pick" class="acc-groups"></div>
+    </div></div>
+
+    <div class="flow-step" data-step="3"><div class="num">3</div><div class="card">
+      <div class="card-head"><div><h2>Textos</h2><p class="muted">Solo ves los campos de las plataformas elegidas.</p></div>
+        <label style="margin-left:auto;min-width:200px">Plantilla<select id="tpl"><option value="">— ninguna —</option></select></label></div>
+      <div class="stack">
+        <label>Título <span class="counter" data-count="title" data-max="100"></span><input id="title" maxlength="100" placeholder="Vacío = nombre del archivo"></label>
+        <label>Hashtags <span class="hint">separados por espacio o coma</span><input id="tags" placeholder="shorts video ejemplo"></label>
+        <div class="plat-texts" id="plat-texts">
+          <div class="plat-text" data-plat="youtube"><div class="row"><span class="pf youtube"><svg><use href="#p-youtube"/></svg></span>YouTube</div>
+            <label>Descripción<textarea id="description" rows="3" maxlength="4800"></textarea></label>
+            <div class="field-row"><label>Visibilidad<select id="yt_privacy"><option value="public">Pública</option><option value="unlisted">Oculta</option><option value="private">Privada</option></select></label>
+              <label>Categoría<select id="yt_category"><option value="22">Gente y blogs</option><option value="24">Entretenimiento</option><option value="23">Humor</option><option value="20">Videojuegos</option><option value="10">Música</option><option value="17">Deportes</option><option value="26">Consejos y estilo</option><option value="27">Educación</option><option value="28">Ciencia y tecnología</option></select></label></div>
+            <div class="field-row"><label>Miniatura<select id="thumb_at"><option value="end">Último fotograma (cierre)</option><option value="start">Primer fotograma</option></select></label></div>
+            <label class="check"><input type="checkbox" id="yt_kids"> Contenido para niños</label></div>
+          <div class="plat-text" data-plat="tiktok"><div class="row"><span class="pf tiktok"><svg><use href="#p-tiktok"/></svg></span>TikTok</div>
+            <label>Texto <span class="counter" data-count="tiktok_caption" data-max="2200"></span><textarea id="tiktok_caption" rows="2" maxlength="2200" placeholder="Vacío = título + hashtags"></textarea></label>
+            <div class="field-row"><label>Modo<select id="tt_mode"><option value="direct">Publicar directamente</option><option value="inbox">Borrador en la app</option></select></label>
+              <label>Quién puede verlo<select id="tt_privacy"><option value="PUBLIC_TO_EVERYONE">Todos</option><option value="FOLLOWER_OF_CREATOR">Seguidores</option><option value="MUTUAL_FOLLOW_FRIENDS">Amigos</option><option value="SELF_ONLY">Solo yo</option></select></label></div>
+            <div class="opts-row"><label class="check"><input type="checkbox" id="tt_no_comment"> Sin comentarios</label><label class="check"><input type="checkbox" id="tt_no_duet"> Sin dúos</label><label class="check"><input type="checkbox" id="tt_no_stitch"> Sin stitch</label><label class="check"><input type="checkbox" id="tt_ai"> Hecho con IA</label></div></div>
+          <div class="plat-text" data-plat="instagram"><div class="row"><span class="pf instagram"><svg><use href="#p-instagram"/></svg></span>Instagram Reels</div>
+            <label>Texto <span class="counter" data-count="instagram_caption" data-max="2200"></span><textarea id="instagram_caption" rows="2" maxlength="2200" placeholder="Vacío = texto de TikTok, o título + hashtags"></textarea></label>
+            <label class="check"><input type="checkbox" id="ig_share_to_feed" checked> Mostrar también en el feed del perfil</label></div>
+          <div class="plat-text" data-plat="facebook"><div class="row"><span class="pf facebook"><svg><use href="#p-facebook"/></svg></span>Facebook Reels</div>
+            <label>Texto <span class="counter" data-count="facebook_caption" data-max="2200"></span><textarea id="facebook_caption" rows="2" maxlength="2200" placeholder="Vacío = texto de TikTok, o título + hashtags"></textarea></label>
+            <label class="check"><input type="checkbox" id="fb_geo"> Mostrarlo solo en el país de cada página <span class="faint small">(experimental)</span></label></div>
+        </div>
+      </div>
+    </div></div>
+
+    <div class="flow-step" data-step="4"><div class="num">4</div><div class="card">
+      <div class="card-head"><h2>Cuándo</h2></div>
+      <div class="stack">
+        <div class="seg" id="when">
+          <label><input type="radio" name="when" value="now" checked><svg class="i"><use href="#i-send"/></svg>Ahora</label>
+          <label><input type="radio" name="when" value="slot"><svg class="i"><use href="#i-clock"/></svg>Siguiente hueco</label>
+          <label><input type="radio" name="when" value="at"><svg class="i"><use href="#i-cal"/></svg>Fecha y hora</label>
+        </div>
+        <input type="datetime-local" id="at" hidden style="max-width:260px">
+        <p class="muted small" id="slot-hint"></p>
+        <div class="summary card" style="background:var(--bg2)" id="summary"></div>
+        <div class="row"><button id="send" class="primary lg"><svg class="i"><use href="#i-send"/></svg>Publicar</button><span class="muted small" id="send-hint"></span></div>
+        <div class="upload-status" id="send-status"></div>
+      </div>
+    </div></div>
+  </div>
+</section>
+
+<!-- ================= PROGRAMACIÓN ================= -->
+<section id="v-programacion" class="view">
+  <div class="page-head"><div><h1>Programación</h1><p class="sub">Lo que va a salir. Las automatizaciones activas aparecen como previstas aunque su vídeo aún no se haya generado.</p></div>
+    <div class="actions"><div class="seg" id="prog-mode"><button data-mode="list" class="on">Lista</button><button data-mode="cal">Calendario</button></div></div></div>
+  <div id="prog-list"><div id="queue" class="posts"></div></div>
+  <div id="prog-cal" hidden>
+    <div class="cal-head"><button class="icon" id="cal-prev"><svg class="i"><use href="#i-left"/></svg></button><h2 id="cal-title"></h2><button class="icon" id="cal-next"><svg class="i"><use href="#i-right"/></svg></button><button class="sm ghost" id="cal-today">Hoy</button></div>
+    <div id="cal" class="cal"></div>
+  </div>
+</section>
+
+<!-- ================= HISTORIAL ================= -->
+<section id="v-historial" class="view">
+  <div class="page-head"><div><h1>Historial</h1><p class="sub">Lo ya publicado, con enlace a cada plataforma, y lo que falló.</p></div>
+    <div class="actions"><div class="seg" id="hist-filter"><button data-f="" class="on">Todo</button><button data-f="done">Publicados</button><button data-f="error">Con errores</button></div></div></div>
+  <div id="history" class="posts"></div>
+</section>
+
+<!-- ================= CUENTAS ================= -->
+<section id="v-cuentas" class="view">
+  <div class="page-head"><div><h1>Cuentas</h1><p class="sub">Asigna a cada cuenta su país e idioma: así las automatizaciones sugieren las cuentas correctas. «Global» = publica contenido de varios países.</p></div>
+    <div class="actions"><button class="primary" id="connect-btn"><svg class="i"><use href="#i-plus"/></svg>Conectar cuenta</button></div></div>
+  <div id="acc-msg"></div>
+  <div class="toolbar"><div class="chips" id="acc-filter"></div></div>
+  <div id="acc-list"></div>
+  <details class="card" style="margin-top:18px"><summary>Estrategia por país: ¿una cuenta por país o una sola?</summary>
+    <div class="strategy" id="acc-strategy" style="margin-top:14px"></div></details>
+</section>
+
+<!-- ================= AJUSTES ================= -->
+<section id="v-ajustes" class="view">
+  <div class="page-head"><div><h1>Ajustes</h1></div></div>
+  <div class="set-grid">
+    <nav class="set-nav" id="set-nav">
+      <button data-set="plataformas" class="on">Plataformas</button>
+      <button data-set="publicacion">Publicación</button>
+      <button data-set="plantillas">Plantillas</button>
+      <button data-set="registro">Registro</button>
+      <button data-set="sistema">Sistema</button>
+    </nav>
+    <div>
+      <div class="pane on" data-set="plataformas">
+        <p class="muted small">Las credenciales solo se guardan en este ordenador (<code>data/autoshorts.db</code>).</p>
+        <div class="card cred"><div class="c-head"><span class="pf lg youtube"><svg><use href="#p-youtube"/></svg></span><div class="grow"><h2>YouTube</h2><span class="muted small">Google Cloud · YouTube Data API v3</span></div><span class="badge" data-cred="youtube"></span></div>
+          <div class="field-row"><label>Client ID<input data-s="youtube_client_id"></label><label>Client secret<input data-s="youtube_client_secret" type="password"></label></div>
+          <label>URI de redirección autorizada<div class="copy-field"><code id="yt-redirect"></code><button class="sm icon" data-copy="yt-redirect"><svg class="i"><use href="#i-copy"/></svg></button></div></label>
+          <details class="guide"><summary>Cómo conseguirlas (10 min)</summary><ol>
+            <li>console.cloud.google.com → crea un proyecto y activa <b>YouTube Data API v3</b>.</li>
+            <li>Pantalla de consentimiento: tipo Externo y <b>Publicar aplicación</b> (en «Prueba» los permisos caducan cada 7 días).</li>
+            <li>Credenciales → ID de cliente OAuth → Aplicación web, con la URI de arriba.</li>
+            <li>Cuota gratuita: unas 6 subidas al día por proyecto.</li></ol></details></div>
+
+        <div class="card cred"><div class="c-head"><span class="pf lg tiktok"><svg><use href="#p-tiktok"/></svg></span><div class="grow"><h2>TikTok</h2><span class="muted small">developers.tiktok.com · Content Posting API</span></div><span class="badge" data-cred="tiktok"></span></div>
+          <div class="field-row"><label>Client key<input data-s="tiktok_client_key"></label><label>Client secret<input data-s="tiktok_client_secret" type="password"></label></div>
+          <label>Redirect URI <span class="hint">vacío = este localhost</span><input data-s="tiktok_redirect_uri" placeholder="https://tu-dominio/callback"></label>
+          <label>En uso<div class="copy-field"><code id="tt-redirect"></code><button class="sm icon" data-copy="tt-redirect"><svg class="i"><use href="#i-copy"/></svg></button></div></label>
+          <label>Scopes<input data-s="tiktok_scopes"></label>
+          <details class="guide"><summary>Cómo conseguirlas</summary><ol>
+            <li>Manage apps → Connect an app; añade <b>Login Kit</b> y <b>Content Posting API</b> (Direct Post).</li>
+            <li>Sin auditoría solo publica en privado y hasta 5 cuentas; la opción de Publicación lo resuelve sola.</li>
+            <li>TikTok suele exigir https: usa una URL tuya y pega la URL final en Cuentas.</li></ol></details></div>
+
+        <div class="card cred"><div class="c-head"><span class="co-pfs row" style="gap:4px"><span class="pf lg instagram"><svg><use href="#p-instagram"/></svg></span><span class="pf lg facebook"><svg><use href="#p-facebook"/></svg></span></span><div class="grow"><h2>Instagram y Facebook</h2><span class="muted small">Meta for Developers · Facebook Login para empresas</span></div><span class="badge" data-cred="meta"></span></div>
+          <div class="field-row"><label>App ID<input data-s="meta_app_id"></label><label>App secret<input data-s="meta_app_secret" type="password"></label><label>Versión Graph API<input data-s="meta_graph_version" placeholder="v26.0"></label></div>
+          <label>Redirect URI <span class="hint">vacío = este localhost</span><input data-s="meta_redirect_uri" placeholder="https://tu-dominio/callback"></label>
+          <label>En uso<div class="copy-field"><code id="meta-redirect"></code><button class="sm icon" data-copy="meta-redirect"><svg class="i"><use href="#i-copy"/></svg></button></div></label>
+          <details class="guide"><summary>Cómo conseguirlas</summary><ol>
+            <li>developers.facebook.com → Crear app → tipo <b>Empresa</b>. Añade <b>Inicio de sesión con Facebook para empresas</b>.</li>
+            <li>En su configuración, pon la URI de arriba en «URI de redireccionamiento de OAuth válidos».</li>
+            <li>Permisos: <code>pages_show_list</code>, <code>pages_read_engagement</code>, <code>pages_manage_posts</code>, <code>business_management</code>, <code>instagram_basic</code>, <code>instagram_content_publish</code>.</li>
+            <li>Instagram debe ser cuenta <b>profesional</b> y estar vinculada a una página de Facebook.</li>
+            <li>En modo desarrollo funciona para tus propias cuentas sin revisión de Meta. Un único login importa todas tus páginas y sus Instagram.</li>
+            <li>Límites: Facebook ~30 Reels por API al día por página; Instagram 50 publicaciones al día.</li></ol></details></div>
+        <div class="row"><button class="primary" data-save-settings><svg class="i"><use href="#i-check"/></svg>Guardar credenciales</button></div>
+      </div>
+
+      <div class="pane" data-set="publicacion">
+        <div class="card stack">
+          <label>Enlace de la app <span class="hint">se usa como {link} en descripciones y en el kit de perfil; a Google Play se le añade el seguimiento UTM</span><input data-s="app_link" placeholder="https://play.google.com/store/apps/details?id=…"></label>
+          <label>Huecos diarios para «Siguiente hueco» <span class="hint">HH:MM separados por coma</span><input data-s="slots" placeholder="12:00,19:00"></label>
+          <label>Intentos máximos por envío<input data-s="max_attempts" type="number" min="1" max="20" style="max-width:140px"></label>
+          <label class="check"><input type="checkbox" data-s="youtube_add_shorts_tag"> Añadir #Shorts al título de YouTube si falta</label>
+          <label class="check"><input type="checkbox" data-s="tiktok_private_fallback"> Si la app de TikTok no está auditada, publicar como privado en vez de fallar</label>
+          <div class="row"><button class="primary" data-save-settings><svg class="i"><use href="#i-check"/></svg>Guardar</button></div>
+        </div>
+      </div>
+
+      <div class="pane" data-set="plantillas">
+        <div class="grid two">
+          <div class="card"><div class="card-head"><h2>Plantillas</h2><button class="sm" id="tpl-new" style="margin-left:auto"><svg class="i"><use href="#i-plus"/></svg>Nueva</button></div><div id="tpls"></div></div>
+          <div class="card stack"><h3 id="tpl-head">Nueva plantilla</h3>
+            <input type="hidden" id="tpl-id">
+            <label>Nombre<input id="tpl-name"></label>
+            <label>Título<input id="tpl-title"></label>
+            <label>Descripción (YouTube)<textarea id="tpl-description" rows="3"></textarea></label>
+            <label>Hashtags<input id="tpl-tags"></label>
+            <label>Texto para TikTok, Instagram y Facebook<textarea id="tpl-tiktok_caption" rows="2"></textarea></label>
+            <div class="row"><button class="primary" id="tpl-save">Guardar plantilla</button></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="pane" data-set="registro">
+        <div class="toolbar"><div class="seg" id="log-level"><button data-l="" class="on">Todo</button><button data-l="error">Errores</button><button data-l="warn">Avisos</button><button data-l="info">Info</button></div></div>
+        <div class="card" style="padding:4px 8px"><table class="logs"><tbody id="logs"></tbody></table></div>
+      </div>
+
+      <div class="pane" data-set="sistema">
+        <div class="card stack">
+          <label>Borrar el vídeo local X días después de publicarse <span class="hint">0 = nunca</span><input data-s="delete_after_days" type="number" min="0" style="max-width:140px"></label>
+          <label>URL local <span class="hint">no cambiar salvo que cambies el puerto</span><input data-s="public_url"></label>
+          <p class="muted small" id="disk"></p>
+          <div class="row"><button class="primary" data-save-settings><svg class="i"><use href="#i-check"/></svg>Guardar</button><a class="btn" href="/api/backup">Descargar copia de seguridad</a></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+    </main>
+  </div>
+</div>
+
+<!-- Editar publicación -->
+<dialog id="edit">
+  <form method="dialog" id="edit-form">
+    <h2>Editar publicación</h2>
+    <label>Título<input name="title" maxlength="100"></label>
+    <label>Descripción (YouTube)<textarea name="description" rows="3"></textarea></label>
+    <label>Hashtags<input name="tags"></label>
+    <label>Texto TikTok<textarea name="tiktok_caption" rows="2"></textarea></label>
+    <div class="field-row"><label>Texto Instagram<textarea name="instagram_caption" rows="2"></textarea></label><label>Texto Facebook<textarea name="facebook_caption" rows="2"></textarea></label></div>
+    <div><label style="margin-bottom:8px">Miniatura <span class="hint">pulsa el fotograma; por defecto, el último</span></label>
+      <div class="thumb-strip" id="thumb-strip"></div></div>
+    <label>Fecha y hora<input type="datetime-local" name="when"></label>
+    <div class="d-actions"><button value="cancel">Cancelar</button><button value="ok" class="primary">Guardar</button></div>
+  </form>
+</dialog>
+
+<!-- Conectar cuenta -->
+<dialog id="connect">
+  <h2>Conectar cuenta</h2><p class="d-sub">Elige plataforma. Puedes conectar tantas cuentas como quieras; luego les asignas país.</p>
+  <div class="connect-opts" id="connect-opts"></div>
+  <details class="small" style="margin-top:14px"><summary>¿Acabaste en otra página con <code>?code=</code> en la dirección? Pégala aquí</summary>
+    <div class="row" style="margin-top:10px"><select id="paste-plat" style="width:auto"><option value="tiktok">TikTok</option><option value="meta">Instagram / Facebook</option></select>
+      <input id="paste-url" class="grow" placeholder="https://…?code=…&state=…"><button id="paste-btn">Conectar</button></div></details>
+  <div class="d-actions"><button onclick="this.closest('dialog').close()">Cerrar</button></div>
+</dialog>
+
+<!-- Kit de perfil -->
+<dialog id="profile-kit">
+  <h2 id="pk-title">Perfil y enlaces</h2><p class="d-sub" id="pk-sub"></p>
+  <div class="stack" id="pk-body"></div>
+  <div class="d-actions"><button onclick="this.closest('dialog').close()">Cerrar</button></div>
+</dialog>
+
+<!-- Nueva automatización -->
+<dialog id="new-dialog">
+  <form method="dialog" id="new-form">
+    <h2>Nueva automatización</h2><p class="d-sub">Un Short diario para un país. Después eliges cuentas, hora y guion.</p>
+    <div class="field-row"><label>País<select name="country" id="nf-country"></select></label><label>Idioma<select name="language" id="nf-language"></select></label></div>
+    <label>Nombre<input name="name" id="nf-name" maxlength="80"></label>
+    <label>Partir de<select name="copy_from" id="nf-copy"><option value="">Textos por defecto</option></select></label>
+    <div id="nf-ready"></div>
+    <div class="d-actions"><button value="cancel">Cancelar</button><button value="ok" class="primary">Crear</button></div>
+  </form>
+</dialog>
+
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="/static/app.js?v=12"></script>
+</body>
+</html>

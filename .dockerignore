@@ -1,0 +1,16 @@
+.git/
+.github/
+.venv/
+__pycache__/
+*.py[cod]
+data/
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.md
+!THIRD_PARTY_NOTICES.md
+.DS_Store

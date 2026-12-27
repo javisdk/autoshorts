@@ -1,0 +1,46 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Byte-compile Python modules
+        run: python -m compileall -q app tests
+
+      - name: Run unit and smoke tests
+        run: python -B -m unittest discover -v tests
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Compose config
+        run: docker compose config >/dev/null
+
+      - name: Build Docker image
+        run: docker build -t autoshorts:ci .
+
+      - name: Run tests inside Docker image
+        run: docker run --rm autoshorts:ci python -B -m unittest discover -v tests

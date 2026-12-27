@@ -1,0 +1,24 @@
+services:
+  autoshorts:
+    build: .
+    image: autoshorts:local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${AUTOSHORTS_PORT:-8790}:8790"
+    environment:
+      AUTOSHORTS_HOST: "0.0.0.0"
+      AUTOSHORTS_PORT: "8790"
+      AUTOSHORTS_DATA: "/data"
+      AUTOSHORTS_PUBLIC_URL: "${AUTOSHORTS_PUBLIC_URL:-http://localhost:8790}"
+      AUTOSHORTS_ALLOWED_HOSTS: "${AUTOSHORTS_ALLOWED_HOSTS:-}"
+      AUTOSHORTS_APP_LINK: "${AUTOSHORTS_APP_LINK:-}"
+      AUTOSHORTS_GENERATOR_SCRIPT: "${AUTOSHORTS_GENERATOR_SCRIPT:-}"
+      AUTOSHORTS_GENERATOR_PYTHON: "${AUTOSHORTS_GENERATOR_PYTHON:-}"
+      AUTOSHORTS_VIDEO_PREFIX: "${AUTOSHORTS_VIDEO_PREFIX:-daily-short}"
+      AUTOSHORTS_VOICE_DIR: "${AUTOSHORTS_VOICE_DIR:-}"
+      AUTOSHORTS_DNS_FALLBACK: "${AUTOSHORTS_DNS_FALLBACK:-0}"
+    volumes:
+      - autoshorts_data:/data
+
+volumes:
+  autoshorts_data:
