@@ -365,9 +365,13 @@ class Core(unittest.TestCase):
             finally:
                 con.close()
             self.assertTrue(enc_val.startswith(app_secrets.ENC_PREFIX))
-            raw = _raw_db_bytes(legacy_db)
+            raw_files = {
+                "database": legacy_db.read_bytes(),
+                "wal": Path(f"{legacy_db}-wal").read_bytes() if Path(f"{legacy_db}-wal").exists() else b"",
+            }
             for plain in (plain_secret, plain_token, plain_refresh):
-                self.assertNotIn(plain.encode("utf-8"), raw)
+                leaked_in = [name for name, data in raw_files.items() if plain.encode("utf-8") in data]
+                self.assertFalse(leaked_in, f"legacy plaintext remains in SQLite storage: {leaked_in}")
 
             # Wrong master key fails cleanly without leaking key or plaintext
             wrong_key = "wrong-passphrase-never-leak-me"

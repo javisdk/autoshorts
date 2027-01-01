@@ -186,6 +186,8 @@ def connect():
         raise RuntimeError(f"Database path {DB_PATH.name} must not be a symlink.")
     con = sqlite3.connect(DB_PATH, timeout=30)
     con.row_factory = sqlite3.Row
+    # Prevent replaced/deleted token cells from remaining in SQLite free pages.
+    con.execute("PRAGMA secure_delete=ON")
     con.execute("PRAGMA foreign_keys=ON")
     try:
         with con:
