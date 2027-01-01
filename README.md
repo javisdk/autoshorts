@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="app/static/icon.svg" alt="AutoShorts logo" width="68" height="68">
+<img src="app/static/icon-192.png" alt="AutoShorts logo" width="68" height="68">
 
 # AutoShorts
 
@@ -16,6 +16,8 @@ Self-hosted short-form video publisher and scheduler for YouTube, TikTok, Instag
 AutoShorts queues, schedules, and uploads short-form videos through official HTTP APIs, backed by a single SQLite database (WAL mode), encrypted credential storage, and a zero-build HTML/CSS/JS interface.
 
 ## Architecture
+
+![AutoShorts upload, scheduling, queue worker, and status workflow](docs/workflow.png)
 
 ```mermaid
 flowchart LR
